@@ -6,6 +6,7 @@ config_hash() gives the reproducibility key: same hash -> same artifacts (PRD §
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -56,8 +57,8 @@ class DomainSpec(BaseModel):
     @field_validator("weight")
     @classmethod
     def _positive_weight(cls, v: float) -> float:
-        if v <= 0:
-            raise ValueError("domain weight must be > 0")
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("domain weight must be finite and > 0")
         return v
 
 
@@ -92,7 +93,10 @@ class DomainPack(BaseModel):
     @classmethod
     def from_yaml(cls, path: str | Path) -> DomainPack:
         with open(path, encoding="utf-8") as f:
-            return cls.model_validate(yaml.safe_load(f))
+            raw = yaml.safe_load(f)
+        if not isinstance(raw, dict):
+            raise ValueError(f"domain pack YAML at {path} must be a mapping (got {type(raw).__name__})")
+        return cls.model_validate(raw)
 
 
 class DataCfg(BaseModel):
@@ -106,6 +110,27 @@ class DataCfg(BaseModel):
     dedup_backend: Literal["fuzzy", "embedding"] = "fuzzy"
     embedding_provider: ProviderCfg | None = None  # required when dedup_backend == "embedding"
     long_context_share: float = 0.05  # fraction of items generated as long-context
+
+    @field_validator("calibration_size", "eval_size")
+    @classmethod
+    def _non_negative_size(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError(f"dataset size must be >= 0, got {v}")
+        return v
+
+    @field_validator("near_dup_threshold")
+    @classmethod
+    def _valid_threshold(cls, v: float) -> float:
+        if not math.isfinite(v) or not 0 < v <= 1:
+            raise ValueError(f"near_dup_threshold must be in (0, 1], got {v}")
+        return v
+
+    @field_validator("long_context_share")
+    @classmethod
+    def _valid_share(cls, v: float) -> float:
+        if not math.isfinite(v) or not 0 <= v <= 1:
+            raise ValueError(f"long_context_share must be in [0, 1], got {v}")
+        return v
 
 
 class Gates(BaseModel):
@@ -134,6 +159,21 @@ class RemoteCfg(BaseModel):
     usd_per_hour: float = 2.5  # used with budget to compute a max-hours kill switch
     gpu_hint: str = "1x 80GB (A100/H100)"
     ssh_host: str | None = None  # user@host once the box exists; enables direct execution
+    ssh_port: int | None = None  # optional non-22 SSH port (Vast.ai / RunPod direct SSH)
+
+    @field_validator("budget_usd")
+    @classmethod
+    def _positive_budget(cls, v: float) -> float:
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError(f"remote budget_usd must be > 0, got {v}")
+        return v
+
+    @field_validator("ssh_port")
+    @classmethod
+    def _valid_ssh_port(cls, v: int | None) -> int | None:
+        if v is not None and not 1 <= v <= 65535:
+            raise ValueError(f"ssh_port must be in 1..65535, got {v}")
+        return v
 
 
 class PruneCfg(BaseModel):
@@ -170,6 +210,21 @@ class RuntimeCfg(BaseModel):
     gpu_layers: int = -1  # -1 = all layers on GPU
     port: int = 18080
 
+    @field_validator("port")
+    @classmethod
+    def _valid_port(cls, v: int) -> int:
+        if not 1 <= v <= 65535:
+            raise ValueError(f"runtime port must be in 1..65535, got {v}")
+        return v
+
+    @field_validator("contexts")
+    @classmethod
+    def _valid_contexts(cls, v: list[int]) -> list[int]:
+        for c in v:
+            if c <= 0:
+                raise ValueError(f"runtime context size must be > 0, got {c}")
+        return v
+
 
 class JudgeCfg(BaseModel):
 
@@ -179,6 +234,13 @@ class JudgeCfg(BaseModel):
     # Bump to invalidate cached judgments: judged items are re-judged in place on the
     # next run (same config hash — datasets and artifacts are NOT regenerated).
     version: str = "j1"
+
+    @field_validator("votes")
+    @classmethod
+    def _positive_votes(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError(f"judge votes must be >= 1, got {v}")
+        return v
 
 
 class PromoteCfg(BaseModel):
@@ -220,9 +282,25 @@ class SweepSpec(BaseModel):
     @field_validator("retention")
     @classmethod
     def _valid_retention(cls, v: list[float]) -> list[float]:
+        seen: set[str] = set()
         for r in v:
-            if not 0 < r <= 1:
+            if not math.isfinite(r) or not 0 < r <= 1:
                 raise ValueError(f"retention must be in (0, 1], got {r}")
+            tag = f"{r:g}"
+            if tag in seen:
+                raise ValueError(f"duplicate retention value in sweep spec: {r:g}")
+            seen.add(tag)
+        return v
+
+    @field_validator("quants")
+    @classmethod
+    def _unique_quants(cls, v: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for q in v:
+            norm = q.strip().upper()
+            if norm in seen:
+                raise ValueError(f"duplicate quant value in sweep spec: {q!r}")
+            seen.add(norm)
         return v
 
     @classmethod
@@ -230,6 +308,8 @@ class SweepSpec(BaseModel):
         path = Path(path)
         with open(path, encoding="utf-8") as f:
             raw = yaml.safe_load(f)
+        if not isinstance(raw, dict):
+            raise ValueError(f"sweep spec YAML at {path} must be a mapping (got {type(raw).__name__})")
         spec = cls.model_validate(raw)
         # resolve file references relative to the spec's own directory
         base = path.parent
@@ -237,7 +317,7 @@ class SweepSpec(BaseModel):
             val = getattr(spec, attr)
             if val and not Path(val).is_absolute():
                 candidate = base / val
-                if candidate.exists():
+                if candidate.exists() or not Path(val).exists():
                     setattr(spec, attr, str(candidate))
         return spec
 
@@ -250,10 +330,12 @@ class SweepSpec(BaseModel):
           dir, fresh datasets) and the same pack at a different path resumes cleanly.
         - Fields that change neither artifacts nor measured scores are excluded:
           workspace/promotion targets, gate thresholds (they re-rank existing
-          measurements), local runtime plumbing (port, server binary path), and
-          judge.version — bumping it invalidates cached judgments and re-judges
-          open-ended items in place, which is the whole point of the knob; minting
-          a new run (and regenerating every dataset) would make it unusable.
+          measurements), local/remote execution plumbing (runtime port & server
+          binary path, llama.cpp tool paths, remote host/port/budget/price,
+          provider timeouts), and judge.version — bumping it invalidates cached
+          judgments and re-judges open-ended items in place, which is the whole
+          point of the knob; minting a new run (and regenerating every dataset)
+          would make it unusable.
         """
         from reaplab.core.hashing import canonical_hash
 
@@ -269,7 +351,10 @@ class SweepSpec(BaseModel):
                 "eval": True,
                 "baseline_gguf": True,
                 "runtime": {"port", "llama_server_path"},
-                "judge": {"version"},
+                "prune": {"remote", "convert_script", "llama_quantize"},
+                "generator": {"timeout_s"},
+                "judge": {"version": True, "provider": {"timeout_s"}},
+                "data": {"embedding_provider": {"timeout_s"}},
             },
         )
         payload["domain_pack_content"] = self._content_key("domain_pack", parse_pack=True)

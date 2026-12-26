@@ -27,6 +27,7 @@ import json
 import logging
 import platform
 import re
+import shutil
 import subprocess
 import time
 from functools import lru_cache
@@ -210,17 +211,17 @@ def read_expert_stats(hf_dir: Path) -> dict[str, Any] | None:
 
 
 def ensure_calibration_dataset(
-    calibration_path: Path, workspace: Workspace, config_hash: str
+    calibration_path: Path, workspace: Workspace, config_hash: str, *, resume: bool = True
 ) -> Path:
     """Convert calibration.jsonl into the REAP dataset folder for THIS config.
 
     Lives at ``runs/<config_hash>/data/calibration_dataset`` (contract C2), so a
     second spec's calibration set can never be the one REAP calibrates against.
-    Idempotent: an existing ``data.jsonl`` under this config's run dir is reused;
-    a missing one is rebuilt.
+    Idempotent: with ``resume=True`` an existing ``data.jsonl`` under this config's
+    run dir is reused; with ``resume=False`` (or if missing) it is rebuilt.
     """
     dataset_dir = workspace.data_dir(config_hash) / CALIBRATION_DATASET_DIRNAME
-    if (dataset_dir / DATASET_FILENAME).exists():
+    if resume and (dataset_dir / DATASET_FILENAME).exists():
         return dataset_dir
     return calib_to_dataset_dir(Path(calibration_path), dataset_dir)
 
@@ -231,6 +232,8 @@ def build_artifacts(
     calibration_path: Path,
     workspace: Workspace,
     state: StateDB,
+    *,
+    resume: bool = True,
 ) -> list[ArtifactManifest]:
     """Produce every GGUF artifact for one retention value (PRD FR-2.1..2.4).
 
@@ -240,11 +243,13 @@ def build_artifacts(
     One :class:`ArtifactManifest` per GGUF, persisted to
     ``runs/<config_hash>/manifests/<artifact_id>.json``.
 
-    Resumable: done stages whose files still exist (and whose manifests carry this
-    config hash) are skipped. Failures are marked in the StateDB and re-raised so
-    the orchestrator can isolate them; a :class:`NeedsManualStep` marks the prune
-    stage 'manual' instead of 'failed' (contract C6) — nothing is broken, the user
-    simply has to run the generated remote script.
+    Resumable: with ``resume=True`` (default), done stages whose files still exist
+    (and whose manifests carry this config hash) are skipped. ``resume=False``
+    rebuilds the calibration dataset, checkpoint, bf16 intermediate, and quants.
+    Failures are marked in the StateDB and re-raised so the orchestrator can
+    isolate them; a :class:`NeedsManualStep` marks the prune stage 'manual'
+    instead of 'failed' (contract C6) — nothing is broken, the user simply has
+    to run the generated remote script.
     """
     config_hash = spec.config_hash()
     workspace.ensure(config_hash)
@@ -255,29 +260,34 @@ def build_artifacts(
     mock = spec.prune.execution_profile == "mock"
     slug = model_slug(spec.model_id)
 
-    dataset_dir = ensure_calibration_dataset(calibration_path, workspace, config_hash)
+    dataset_dir = ensure_calibration_dataset(calibration_path, workspace, config_hash, resume=resume)
 
     # -- prune stage --------------------------------------------------------
     stage, key = prune_stage(retention)
     hf_dir = art_dir / f"{slug}-{rtag}-hf"
+    prune_work_dir = workspace.run_dir(config_hash) / "prune"
     prune_meta = state.meta(stage, key)
     prune_s = 0.0
     peak_mem_gb: float | None = None
     peak_mem_note: str | None = None
     saliency_stats: dict[str, Any] | None = None
 
-    if state.is_done(stage, key) and (hf_dir / "config.json").exists():
+    if resume and state.is_done(stage, key) and (hf_dir / "config.json").exists():
         # resume: the checkpoint is under THIS config's artifact dir, so it is ours
         peak_mem_gb = prune_meta.get("peak_mem_gb")
         peak_mem_note = prune_meta.get("peak_mem_note")
         saliency_stats = prune_meta.get("saliency_stats")
     else:
+        if not resume:
+            if hf_dir.exists():
+                shutil.rmtree(hf_dir)
+            (prune_work_dir / f"pruned_{rtag}.tar.gz").unlink(missing_ok=True)
         profile = profiles.get_profile(
             # per-config work dir: a tarball produced for a DIFFERENT pack (hence
             # different calibration data) must never be picked up as this config's
             # pruned checkpoint just because it shares a retention value
             spec,
-            work_dir=workspace.run_dir(config_hash) / "prune",
+            work_dir=prune_work_dir,
             log_dir=workspace.logs(config_hash),
         )
         state.mark_running(stage, key)
@@ -311,7 +321,7 @@ def build_artifacts(
     bf16_path = art_dir / f"{slug}-{rtag}-bf16.gguf"
     tools: gguf.LlamaCppTools | None = None
     bf16_s = 0.0
-    if not bf16_path.exists():
+    if not resume or not bf16_path.exists():
         t0 = time.monotonic()
         if mock:
             gguf.write_fake_gguf(bf16_path, seed=f"{spec.model_id}|{rtag}|bf16")
@@ -324,13 +334,17 @@ def build_artifacts(
         bf16_s = time.monotonic() - t0
 
     # -- quant grid -----------------------------------------------------------
+    # Shared prune_s + bf16_s are attributed to the FIRST built quant so summing
+    # manifest.wall_clock_s across a multi-quant grid equals true build wall-clock
+    # instead of counting a 3-hour prune once per quant.
+    shared_s = prune_s + bf16_s
     manifests: list[ArtifactManifest] = []
     for canonical in quants:
         artifact_id = pruned_artifact_id(retention, canonical)
         stage, key = convert_stage(artifact_id)
         gguf_path = art_dir / f"{slug}-{artifact_id}.gguf"
 
-        if state.is_done(stage, key):
+        if resume and state.is_done(stage, key):
             loaded = _reusable_manifest(man_dir, artifact_id, config_hash, gguf_path)
             if loaded is not None:
                 manifests.append(loaded)
@@ -339,7 +353,11 @@ def build_artifacts(
         state.mark_running(stage, key)
         try:
             t0 = time.monotonic()
-            if mock:
+            if canonical == "BF16" and gguf_path == bf16_path:
+                # bf16_path IS already the BF16 GGUF; invoking llama-quantize with
+                # identical input and output paths would clobber the file in place.
+                pass
+            elif mock:
                 gguf.write_fake_gguf(gguf_path, seed=f"{spec.model_id}|{artifact_id}")
             else:
                 if tools is None:
@@ -364,10 +382,11 @@ def build_artifacts(
                 reap_commit=spec.prune.reap_commit,
                 saliency_stats=saliency_stats,
                 peak_mem_gb=peak_mem_gb,
-                wall_clock_s=round(prune_s + bf16_s + quant_s, 3),
+                wall_clock_s=round(shared_s + quant_s, 3),
                 versions=versions,
             )
             man_path = _save_manifest(manifest, man_dir)
+            shared_s = 0.0
         except Exception as e:
             state.mark_failed(stage, key, str(e))
             raise

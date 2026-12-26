@@ -195,6 +195,23 @@ class TestSubprocessArgv:
         with pytest.raises(PruneError, match="CUDA error: OOM"):
             quantize(src, tmp_path / "o.gguf", "Q4_K_M", fake_tools)
 
+    def test_failed_convert_cleans_up_partial_output(
+        self, fake_tools: LlamaCppTools, tmp_path: Path, monkeypatch
+    ):
+        hf_dir = tmp_path / "ckpt"
+        hf_dir.mkdir()
+        (hf_dir / "config.json").write_text("{}", encoding="utf-8")
+        out = tmp_path / "partial-bf16.gguf"
+
+        def fake_run(argv, **kwargs):
+            out.write_bytes(b"GGUF-truncated")  # crashed mid-write
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="disk full")
+
+        monkeypatch.setattr(gguf.subprocess, "run", fake_run)
+        with pytest.raises(PruneError, match="disk full"):
+            convert_to_gguf(hf_dir, out, fake_tools)
+        assert not out.exists(), "partial bf16 GGUF must not stay on disk to poison resume"
+
 
 class TestDetectQuantFromName:
     @pytest.mark.parametrize(
@@ -204,6 +221,8 @@ class TestDetectQuantFromName:
             ("model-q5_k_m.gguf", "Q5_K_M"),
             ("model.bf16.gguf", "BF16"),
             ("mystery.gguf", None),
+            ("model_def32_custom.gguf", None),
+            ("abcdef16.gguf", None),
         ],
     )
     def test_detection(self, name: str, expected: str | None):

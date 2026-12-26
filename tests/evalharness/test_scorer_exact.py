@@ -111,3 +111,18 @@ def test_compatible_units_still_match(make_record, rresp, response, gold):
     item = make_record(task_type=TaskType.EXACT, gold=gold)
     score, passed, detail = scorer.score(item, rresp(response))
     assert (score, passed) == (1.0, True), detail
+
+
+def test_mixed_unit_never_matches_anything(make_record, rresp):
+    for response, gold in (("$10%", "10"), ("10", "$10%"), ("$10%", "10$%")):
+        item = make_record(task_type=TaskType.EXACT, gold=gold)
+        score, passed, detail = scorer.score(item, rresp(response))
+        assert (score, passed) == (0.0, False)
+        assert detail["unit_mismatch"] is True
+
+
+def test_negative_currency_matches(make_record, rresp):
+    item = make_record(task_type=TaskType.EXACT, gold="-100")
+    score, passed, detail = scorer.score(item, rresp("-$100.00"))
+    assert (score, passed) == (1.0, True), detail
+    assert as_measure("-$100") == (-100.0, "currency")

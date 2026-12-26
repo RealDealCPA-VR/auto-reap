@@ -135,3 +135,38 @@ def test_corrupt_cache_file_is_rejudged(item, tmp_path):
 def test_votes_must_be_positive(item, tmp_path):
     with pytest.raises(ValueError, match="votes"):
         _judge(item, ScriptedJudge(["x"]), 0, tmp_path)
+
+
+def test_provider_error_is_not_permanently_cached(item, tmp_path):
+    """A transient ProviderError must not poison the disk cache forever."""
+    from reaplab.core.providers import ProviderError
+
+    class FlakyJudge(LLMProvider):
+        name = "flaky"
+
+        def __init__(self):
+            super().__init__(ProviderCfg(kind="mock"))
+            self.calls = 0
+
+        def complete(self, prompt: str, **kw: Any) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                raise ProviderError("503 service unavailable")
+            return LLMResponse(text='{"winner": "A"}')
+
+    flaky = FlakyJudge()
+    score1, detail1 = _judge(item, flaky, 1, tmp_path)
+    assert score1 == 0.5
+    assert detail1.get("cache_skipped") == "provider_error"
+    assert not list((tmp_path / "cache").glob("*.json"))
+
+    # Next call recovers and caches the real verdict
+    score2, detail2 = _judge(item, flaky, 1, tmp_path)
+    assert score2 == 1.0
+    assert detail2["cached"] is False
+    assert list((tmp_path / "cache").glob("*.json"))
+
+    # Third call hits the cache
+    score3, detail3 = _judge(item, flaky, 1, tmp_path)
+    assert score3 == 1.0 and detail3["cached"] is True
+    assert flaky.calls == 2

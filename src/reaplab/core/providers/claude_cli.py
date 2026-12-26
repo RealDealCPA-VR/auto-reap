@@ -56,24 +56,34 @@ class ClaudeCliProvider(LLMProvider):
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 timeout=self.cfg.timeout_s,
             )
         except subprocess.TimeoutExpired as e:
             raise ProviderError(f"claude CLI timed out after {self.cfg.timeout_s}s") from e
+        except OSError as e:
+            raise ProviderError(f"failed to run claude CLI ({cmd[0]}): {e}") from e
         if proc.returncode != 0:
             raise ProviderError(
                 f"claude CLI exited {proc.returncode}: {(proc.stderr or proc.stdout)[:500]}"
             )
         try:
             payload = json.loads(proc.stdout)
-            text = payload.get("result", "")
-            usage = payload.get("usage") or {}
+        except json.JSONDecodeError:
+            # older CLI or plain-text mode: treat stdout as the answer
+            return LLMResponse(text=proc.stdout.strip())
+        if isinstance(payload, dict) and ("result" in payload or payload.get("is_error")):
+            if payload.get("is_error"):
+                detail = str(payload.get("result") or payload.get("error") or proc.stdout)[:500]
+                raise ProviderError(f"claude CLI returned an error: {detail}")
+            raw_text = payload.get("result")
+            text = "" if raw_text is None else str(raw_text)
+            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
             return LLMResponse(
                 text=text,
                 prompt_tokens=usage.get("input_tokens"),
                 completion_tokens=usage.get("output_tokens"),
                 raw={"session_id": payload.get("session_id"), "cost_usd": payload.get("total_cost_usd")},
             )
-        except json.JSONDecodeError:
-            # older CLI or plain-text mode: treat stdout as the answer
-            return LLMResponse(text=proc.stdout.strip())
+        # plain-text stdout that happened to be raw JSON (e.g. an older CLI emitting a JSON array)
+        return LLMResponse(text=proc.stdout.strip())

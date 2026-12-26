@@ -62,21 +62,28 @@ def _check_llamacpp(spec: SweepSpec | None) -> Check:
         tools = LlamaCppTools.discover(convert_script=convert, quantize_bin=quantize)
     except ToolNotFoundError as e:
         level = "FAIL" if spec and spec.prune.execution_profile != "mock" else "WARN"
-        return ("llama.cpp", level, f"{e} Get binaries: {_LLAMA_RELEASES}")
+        return ("llama.cpp", level, str(e))
     return ("llama.cpp", "OK", f"convert={tools.convert_script} quantize={tools.quantize_bin}")
 
 
-def _check_llama_server() -> Check:
-    path = shutil.which("llama-server")
-    if path:
-        return ("llama-server", "OK", path)
-    return (
-        "llama-server",
-        "WARN",
-        "not on PATH - needed for runtime kind 'llama-server'. Either install it "
-        f"({_LLAMA_RELEASES}) or point runtime at a running server (kind: openai-compat, "
-        "e.g. LM Studio at http://localhost:1234/v1).",
-    )
+def _check_llama_server(spec: SweepSpec | None = None) -> Check:
+    from reaplab.prune import ToolNotFoundError, discover_llama_server  # noqa: PLC0415
+
+    explicit = spec.runtime.llama_server_path if spec else None
+    try:
+        path = discover_llama_server(explicit=explicit)
+    except ToolNotFoundError as e:
+        needed = spec is not None and spec.runtime.kind == "llama-server"
+        summary = e.args[0].splitlines()[0].rstrip(".")
+        return (
+            "llama-server",
+            "FAIL" if needed else "WARN",
+            f"{summary} - needed for runtime kind 'llama-server'. Install "
+            f"({_LLAMA_RELEASES}), set runtime.llama_server_path / LLAMA_SERVER / LLAMA_CPP_DIR, "
+            "or point runtime at a running server (kind: openai-compat, e.g. LM Studio at "
+            "http://localhost:1234/v1).",
+        )
+    return ("llama-server", "OK", str(path))
 
 
 def _check_gpu() -> Check:
@@ -105,8 +112,11 @@ def _check_lmstudio(spec: SweepSpec | None) -> Check:
             "is installed if you expect the model to appear in its UI"
         )
     try:
-        httpx.get("http://localhost:1234/v1/models", timeout=2.0)
-        bits.append("server responding on :1234")
+        resp = httpx.get("http://localhost:1234/v1/models", timeout=2.0)
+        if resp.status_code < 400:
+            bits.append("server responding on :1234")
+        else:
+            bits.append(f"server on :1234 returned HTTP {resp.status_code}")
     except httpx.HTTPError:
         bits.append("server not responding on :1234 (fine unless runtime/base_url points at it)")
     return ("LM Studio", level, "; ".join(bits))
@@ -120,7 +130,7 @@ def _check_disk(spec: SweepSpec | None) -> Check:
         return (
             "disk",
             "FAIL" if spec else "WARN",
-            f"{free:.0f} GB free at {target.resolve().anchor}, sweep guard wants {need:g} GB "
+            f"{free:.0f} GB free at {target.resolve()}, sweep guard wants {need:g} GB "
             "(candidates weigh 15-35 GB each). Point `workspace:` at a larger drive.",
         )
     return ("disk", "OK", f"{free:.0f} GB free (guard: {need:g} GB)")
@@ -166,16 +176,42 @@ def _check_license(spec: SweepSpec | None) -> Check:
     )
 
 
-def _check_git_uv() -> Check:
+def _check_git_uv(spec: SweepSpec | None = None) -> Check:
     missing = [t for t in ("git", "uv") if not shutil.which(t)]
     if missing:
+        level = "FAIL" if spec and spec.prune.execution_profile == "local-offload" else "WARN"
         return (
             "git/uv",
-            "WARN",
+            level,
             f"missing: {', '.join(missing)} - needed for the local-offload/remote prune profiles "
             "(cloning + building the REAP repo).",
         )
     return ("git/uv", "OK", "both on PATH")
+
+
+def _check_prune_profile(spec: SweepSpec) -> Check | None:
+    from reaplab.prune.profiles import ALLOW_LOCAL_OFFLOAD_ENV, is_windows  # noqa: PLC0415
+
+    profile = spec.prune.execution_profile
+    if profile == "local-offload" and is_windows() and os.environ.get(ALLOW_LOCAL_OFFLOAD_ENV) != "1":
+        return (
+            "prune profile",
+            "FAIL",
+            "local-offload cannot run on Windows (REAP pins vllm, which has no Windows wheels). "
+            "Switch to prune.execution_profile: remote, run from Linux/WSL, or set "
+            f"{ALLOW_LOCAL_OFFLOAD_ENV}=1.",
+        )
+    if profile == "remote" and spec.prune.remote.ssh_host:
+        missing = [t for t in ("ssh", "scp") if not shutil.which(t)]
+        if missing:
+            return (
+                "remote ssh",
+                "FAIL",
+                f"prune.remote.ssh_host is set but {', '.join(missing)} not on PATH. "
+                "Install OpenSSH Client or unset ssh_host to use manual remote steps.",
+            )
+        return ("remote ssh", "OK", f"ssh/scp on PATH (host {spec.prune.remote.ssh_host})")
+    return None
 
 
 def _check_provider(name: str, cfg: ProviderCfg) -> Check:
@@ -188,12 +224,33 @@ def _check_provider(name: str, cfg: ProviderCfg) -> Check:
         env = cfg.api_key_env or "ANTHROPIC_API_KEY"
         ok = bool(os.environ.get(env))
         return (name, "OK" if ok else "FAIL", f"${env} " + ("set" if ok else "is empty"))
+    headers: dict[str, str] = {}
+    if cfg.api_key_env:
+        key = os.environ.get(cfg.api_key_env)
+        if not key:
+            return (name, "FAIL", f"api_key_env=${cfg.api_key_env} is empty")
+        headers["Authorization"] = f"Bearer {key}"
     base = (cfg.base_url or "http://localhost:1234/v1").rstrip("/")
     try:
-        httpx.get(f"{base}/models", timeout=3.0)
+        resp = httpx.get(f"{base}/models", headers=headers, timeout=3.0)
+        resp.raise_for_status()
         return (name, "OK", f"{base} reachable")
+    except httpx.HTTPStatusError as e:
+        return (name, "FAIL", f"{base} returned HTTP {e.response.status_code}")
     except httpx.HTTPError as e:
         return (name, "FAIL", f"{base} unreachable ({type(e).__name__}) - start the server first")
+
+
+def _check_embedding_provider(spec: SweepSpec) -> Check:
+    cfg = spec.data.embedding_provider or spec.generator
+    if cfg.kind in ("claude-cli", "anthropic-api"):
+        return (
+            "embedding provider",
+            "FAIL",
+            f"dedup_backend=embedding cannot use {cfg.kind!r} (no embeddings API). Set "
+            "data.embedding_provider to an openai-compat endpoint or switch dedup_backend to 'fuzzy'.",
+        )
+    return _check_provider("embedding provider", cfg)
 
 
 def run_doctor(console: Console, spec_path: Path | None = None, strict: bool = False) -> int:
@@ -203,23 +260,45 @@ def run_doctor(console: Console, spec_path: Path | None = None, strict: bool = F
 
     if spec_path is not None:
         try:
+            from reaplab.datagen.planning import _validate_pack_for_generation  # noqa: PLC0415
+            from reaplab.prune.baseline import _user_baseline_quant  # noqa: PLC0415
+            from reaplab.prune.runner import validated_quants  # noqa: PLC0415
+
             spec = SweepSpec.from_yaml(spec_path)
             pack = DomainPack.from_yaml(spec.domain_pack)
+            _validate_pack_for_generation(pack)
+            quants = validated_quants(spec)
+            for field_name in ("calibration", "eval", "baseline_gguf"):
+                val = getattr(spec, field_name)
+                if val and not Path(val).exists():
+                    raise FileNotFoundError(f"spec.{field_name} not found at {val}")
+            if spec.include_baseline and spec.baseline_gguf:
+                bquant, _ = _user_baseline_quant(spec)
+                uncovered = [q for q in quants if q != bquant]
+                if uncovered:
+                    raise ValueError(
+                        f"baseline_gguf covers {bquant} only, not {', '.join(uncovered)}"
+                    )
             checks.append(("sweep spec", "OK", f"{spec_path} (pack '{pack.name}', {len(pack.domains)} domains)"))
         except Exception as e:  # noqa: BLE001 - any spec error is a finding, not a crash
             checks.append(("sweep spec", "FAIL", f"{spec_path}: {e}"))
 
     checks.append(_check_claude_cli())
     checks.append(_check_llamacpp(spec))
-    checks.append(_check_llama_server())
+    checks.append(_check_llama_server(spec))
     checks.append(_check_gpu())
     checks.append(_check_lmstudio(spec))
     checks.append(_check_disk(spec))
-    checks.append(_check_git_uv())
+    checks.append(_check_git_uv(spec))
     checks.append(_check_license(spec))
     if spec is not None:
+        profile_check = _check_prune_profile(spec)
+        if profile_check is not None:
+            checks.append(profile_check)
         checks.append(_check_provider("generator provider", spec.generator))
         checks.append(_check_provider("judge provider", spec.judge.provider))
+        if spec.data.dedup_backend == "embedding":
+            checks.append(_check_embedding_provider(spec))
         if spec.runtime.kind == "openai-compat":
             checks.append(
                 _check_provider(

@@ -24,7 +24,7 @@ import re
 import shutil
 import subprocess
 import tarfile
-import time
+import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -69,7 +69,11 @@ _TOKEN_RE = re.compile(r"(HF_TOKEN=)\S+")
 
 def redact(text: str) -> str:
     """Mask HF_TOKEN values in any string we log or raise (PRD/doc promise: never logged)."""
-    return _TOKEN_RE.sub(r"\1***", text)
+    out = _TOKEN_RE.sub(r"\1***", text)
+    token = (os.environ.get("HF_TOKEN") or "").strip()
+    if len(token) >= 4 and token in out:
+        out = out.replace(token, "***")
+    return out
 
 
 def _display(argv: list[str]) -> str:
@@ -184,14 +188,26 @@ def _run_logged(
                 handle = psutil.Process(proc.pid)
             except Exception:  # noqa: BLE001 - sampling is best-effort, never fatal
                 handle = None
-        last_sample = 0.0
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            log.write(line)
-            if handle is not None and time.monotonic() - last_sample >= 2.0:
-                last_sample = time.monotonic()
-                peak_gb = max(peak_gb, _tree_rss_gb(handle))
-        code = proc.wait()
+        stop_sampling = threading.Event()
+        sampler: threading.Thread | None = None
+        if handle is not None:
+            def _poll_mem() -> None:
+                nonlocal peak_gb
+                while not stop_sampling.is_set():
+                    peak_gb = max(peak_gb, _tree_rss_gb(handle))
+                    stop_sampling.wait(2.0)
+
+            sampler = threading.Thread(target=_poll_mem, daemon=True)
+            sampler.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log.write(redact(line))
+            code = proc.wait()
+        finally:
+            stop_sampling.set()
+            if sampler is not None:
+                sampler.join(timeout=5.0)
     if code != 0:
         raise PruneError(
             f"Command failed (exit {code}): {_display(argv)}\nFull output: {log_path}"
@@ -345,13 +361,14 @@ class LocalOffloadProfile(ExecutionProfile):
         if not git:
             raise PrerequisiteError(
                 "git is required to clone the REAP repo but was not found on PATH.\n"
-                "Install it: winget install Git.Git  (then reopen the terminal)."
+                "Install it: winget install Git.Git (Windows) or apt/dnf/brew install git (Linux/macOS)."
             )
         uv = shutil.which("uv")
         if not uv:
             raise PrerequisiteError(
                 "uv is required to build the REAP environment but was not found on PATH.\n"
-                "Install it: winget install astral-sh.uv  (or: pip install uv)."
+                "Install it: winget install astral-sh.uv (Windows), "
+                "curl -LsSf https://astral.sh/uv/install.sh | sh (Linux/macOS), or pip install uv."
             )
         resolve_hf_model_dir(spec.model_id)  # raises with `hf download` guidance
 
@@ -379,6 +396,8 @@ class LocalOffloadProfile(ExecutionProfile):
             self.peak_mem_gb = peak
 
         found = _find_pruned_checkpoint(repo)
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
         out_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(found), str(out_dir))
         return out_dir
@@ -406,6 +425,9 @@ def build_remote_script(spec: SweepSpec, retention: float) -> str:
     seconds = budget_timeout_seconds(spec)
     remote = spec.prune.remote
     prune_line = _shell_join(["uv", "run", *build_prune_command(spec, retention, "$DATASET")])
+    q_repo = _shell_join([spec.prune.reap_repo])
+    q_commit = _shell_join([spec.prune.reap_commit])
+    q_model = _shell_join([spec.model_id])
     hours = seconds / 3600
     return f"""#!/usr/bin/env bash
 # reap-lab remote prune -- generated, self-contained. Retention {retention:g} ({rtag}).
@@ -439,10 +461,10 @@ cd "$WORK"
 
 echo "== [1/6] clone reap at pinned commit {spec.prune.reap_commit}"
 if [ ! -d reap/.git ]; then
-  git clone --recursive {spec.prune.reap_repo} reap
+  git clone --recursive {q_repo} reap
 fi
 cd reap
-git checkout {spec.prune.reap_commit}
+git checkout {q_commit}
 git submodule update --init --recursive
 
 echo "== [2/6] build environment (uv)"
@@ -454,7 +476,7 @@ bash scripts/build.sh
 
 echo "== [3/6] pre-download model into the HF cache (HF_TOKEN read from the environment)"
 export HF_TOKEN="${{HF_TOKEN:-}}"
-uv run hf download {spec.model_id} || uv run huggingface-cli download {spec.model_id}
+uv run hf download {q_model} || uv run huggingface-cli download {q_model}
 
 echo "== [4/6] verify calibration dataset folder"
 DATASET="$WORK/dataset"
@@ -464,6 +486,8 @@ if [ ! -f "$DATASET/{DATASET_FILENAME}" ]; then
 fi
 
 echo "== [5/6] prune (compression-ratio {format_ratio(retention)})"
+BEFORE_PRUNE="$WORK/.prune_start_{rtag}"
+touch "$BEFORE_PRUNE"
 {prune_line}
 
 echo "== [6/6] package pruned checkpoint"
@@ -472,7 +496,15 @@ if [ -z "$OUT" ]; then
   echo "ERROR: no pruned_models directory found after the run." >&2
   exit 3
 fi
-tar czf "$WORK/pruned_{rtag}.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+# Package only the checkpoint created by THIS run when reusing a box across retentions
+NEW_CKPT_CFG=$(find "$OUT" -mindepth 1 -maxdepth 2 -name config.json -newer "$BEFORE_PRUNE" 2>/dev/null | head -n 1 || true)
+if [ -n "$NEW_CKPT_CFG" ]; then
+  NEW_CKPT="$(dirname "$NEW_CKPT_CFG")"
+  REL_CKPT="${{NEW_CKPT#$(dirname "$OUT")/}}"
+  tar czf "$WORK/pruned_{rtag}.tar.gz" -C "$(dirname "$OUT")" "$REL_CKPT"
+else
+  tar czf "$WORK/pruned_{rtag}.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+fi
 echo "DONE: $WORK/pruned_{rtag}.tar.gz"
 """
 
@@ -517,9 +549,11 @@ class RemoteProfile(ExecutionProfile):
         tar_local = self.work_dir / f"pruned_{rtag}.tar.gz"
 
         host = spec.prune.remote.ssh_host
+        if tar_local.exists() and tar_local.stat().st_size > 0:
+            return self._extract_tar(tar_local, out_dir, rtag)
         if host:
             self._run_over_ssh(spec, host, script_path, dataset_dir, tar_local, rtag)
-        elif not tar_local.exists():
+        else:
             instructions = self._write_instructions(spec, retention, script_path, dataset_dir, tar_local)
             raise NeedsManualStep(
                 f"Remote prune for {rtag} needs one manual step (no prune.remote.ssh_host configured).\n"
@@ -558,6 +592,10 @@ class RemoteProfile(ExecutionProfile):
         of every user).
         """
         script_name = f"prune_remote_{rtag}.sh"
+        port = spec.prune.remote.ssh_port
+        ssh_opts = ["-p", str(port)] if port is not None else []
+        scp_opts = ["-P", str(port)] if port is not None else []
+        ssh_hint = f"ssh -p {port} {host}" if port is not None else f"ssh {host}"
         token = os.environ.get("HF_TOKEN")
         if token:
             run_cmd = (
@@ -569,31 +607,31 @@ class RemoteProfile(ExecutionProfile):
             run_input = None
         steps: list[tuple[list[str], str, float | None, str | None]] = [
             (
-                ["ssh", host, f"mkdir -p {REMOTE_WORKDIR} && rm -rf {REMOTE_WORKDIR}/dataset"],
+                ["ssh", *ssh_opts, host, f"mkdir -p {REMOTE_WORKDIR} && rm -rf {REMOTE_WORKDIR}/dataset"],
                 "prepare remote work dir",
                 300.0,
                 None,
             ),
             (
-                ["scp", str(script_path), f"{host}:{REMOTE_WORKDIR}/{script_name}"],
+                ["scp", *scp_opts, str(script_path), f"{host}:{REMOTE_WORKDIR}/{script_name}"],
                 "upload provisioning script",
                 600.0,
                 None,
             ),
             (
-                ["scp", "-r", str(dataset_dir), f"{host}:{REMOTE_WORKDIR}/dataset"],
+                ["scp", *scp_opts, "-r", str(dataset_dir), f"{host}:{REMOTE_WORKDIR}/dataset"],
                 "upload calibration dataset",
                 1800.0,
                 None,
             ),
             (
-                ["ssh", host, run_cmd],
+                ["ssh", *ssh_opts, host, run_cmd],
                 "run remote prune",
                 budget_timeout_seconds(spec) + 1800.0,
                 run_input,
             ),
             (
-                ["scp", f"{host}:{REMOTE_WORKDIR}/pruned_{rtag}.tar.gz", str(tar_local)],
+                ["scp", *scp_opts, f"{host}:{REMOTE_WORKDIR}/pruned_{rtag}.tar.gz", str(tar_local)],
                 "download pruned checkpoint tarball",
                 None,
                 None,
@@ -602,7 +640,7 @@ class RemoteProfile(ExecutionProfile):
         log_path = self.log_dir / f"remote-{rtag}.log"
         for argv, what, timeout, stdin_text in steps:
             self._ssh_step(
-                argv, what=what, host=host, timeout=timeout, log_path=log_path, stdin_text=stdin_text
+                argv, what=what, host=ssh_hint, timeout=timeout, log_path=log_path, stdin_text=stdin_text
             )
         if not tar_local.exists() or tar_local.stat().st_size == 0:
             raise PruneError(
@@ -652,10 +690,11 @@ class RemoteProfile(ExecutionProfile):
                 log.write(redact(result.stderr))
         if result.returncode != 0:
             tail = ((getattr(result, "stderr", "") or "") + (getattr(result, "stdout", "") or ""))[-1500:]
+            verify_cmd = host if host.startswith("ssh ") else f"ssh {host}"
             raise PruneError(
                 f"Remote step failed: {what} (exit {result.returncode}).\n"
                 f"Command: {_display(argv)}\n"
-                f"Verify you can connect manually: ssh {host}\n"
+                f"Verify you can connect manually: {verify_cmd}\n"
                 f"Output tail:\n{redact(tail)}\nFull log: {log_path}"
             )
 
@@ -671,17 +710,26 @@ class RemoteProfile(ExecutionProfile):
         if extract_dir.exists():
             shutil.rmtree(extract_dir)
         extract_dir.mkdir(parents=True)
-        with tarfile.open(tar_local, "r:gz") as tf:
+        try:
             try:
-                tf.extractall(extract_dir, filter="data")
-            except TypeError:  # Python < 3.11.4 lacks the filter parameter
-                tf.extractall(extract_dir)  # noqa: S202 - tar produced by our own script
-        found = _find_pruned_checkpoint(extract_dir)
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        out_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(found), str(out_dir))
-        return out_dir
+                with tarfile.open(tar_local, "r:gz") as tf:
+                    try:
+                        tf.extractall(extract_dir, filter="data")
+                    except TypeError:  # Python < 3.11.4 lacks the filter parameter
+                        tf.extractall(extract_dir)  # noqa: S202 - tar produced by our own script
+            except (tarfile.TarError, EOFError, OSError) as e:
+                raise PruneError(
+                    f"Could not extract pruned-checkpoint tarball {tar_local}: {e}\n"
+                    "The download may be truncated or corrupt; re-download the tarball and re-run."
+                ) from e
+            found = _find_pruned_checkpoint(extract_dir)
+            if out_dir.exists():
+                shutil.rmtree(out_dir)
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(found), str(out_dir))
+            return out_dir
+        finally:
+            shutil.rmtree(extract_dir, ignore_errors=True)
 
     # -- manual-mode instructions ------------------------------------------------
 
@@ -740,7 +788,7 @@ def get_profile(spec: SweepSpec, work_dir: Path, log_dir: Path | None = None) ->
     """Factory: ``spec.prune.execution_profile`` -> profile instance.
 
     ``work_dir`` holds clones, generated scripts, tarballs, and extraction
-    scratch (the runner passes ``<workspace>/prune``).
+    scratch (the runner passes ``<workspace>/runs/<config_hash>/prune``).
     """
     profile = spec.prune.execution_profile
     if profile == "mock":

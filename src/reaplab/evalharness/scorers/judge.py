@@ -62,7 +62,9 @@ def _one_vote(
         resp = provider.complete(prompt, system=JUDGE_SYSTEM, temperature=0.0, json_mode=True)
         verdict = extract_json(resp.text)
         winner = str(verdict.get("winner", "")).strip().upper() if isinstance(verdict, dict) else ""
-    except (ProviderError, ValueError) as e:
+    except ProviderError as e:
+        return "tie", {"malformed": True, "provider_error": True, "error": str(e)[:200], "swapped": swap}
+    except ValueError as e:
         return "tie", {"malformed": True, "error": str(e)[:200], "swapped": swap}
     if winner not in ("A", "B", "TIE"):
         return "tie", {"malformed": True, "raw_winner": winner[:40], "swapped": swap}
@@ -115,6 +117,7 @@ def judge_item(
     top = counts.most_common()
     majority = top[0][0] if len(top) == 1 or top[0][1] > top[1][1] else "tie"
     score = {"win": 1.0, "tie": 0.5, "loss": 0.0}[majority]
+    had_provider_error = any(v.get("provider_error") for v in vote_infos)
     detail: dict[str, Any] = {
         "majority": majority,
         "votes": outcomes,
@@ -122,7 +125,12 @@ def judge_item(
         "judge_version": judge_version,
         "cached": False,
     }
-    tmp = cache_file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"score": score, "detail": detail}), encoding="utf-8")
-    tmp.replace(cache_file)
+    if had_provider_error:
+        # Transient provider failures (rate limits, outages, bad keys) must not poison
+        # the disk cache permanently; re-running after recovery will re-judge cleanly.
+        detail["cache_skipped"] = "provider_error"
+    else:
+        tmp = cache_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"score": score, "detail": detail}), encoding="utf-8")
+        tmp.replace(cache_file)
     return score, detail

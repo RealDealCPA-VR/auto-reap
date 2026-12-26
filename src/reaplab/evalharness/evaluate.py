@@ -155,6 +155,7 @@ def _resume_rows(
 
     keep: list[ItemResult] = []
     reusable: dict[str, ItemResult] = {}
+    reusable_pos: dict[str, int] = {}
     dropped = 0
     for row in rows:
         if row.artifact_id != manifest.artifact_id:
@@ -164,7 +165,13 @@ def _resume_rows(
         if resume and record is not None and _reusable(
             row, manifest, record, baseline_responses, judge_version
         ):
-            keep.append(row)
+            if row.item_id in reusable_pos:
+                # Replace earlier duplicate in place so results.jsonl stays 1:1
+                keep[reusable_pos[row.item_id]] = row
+                dropped += 1
+            else:
+                reusable_pos[row.item_id] = len(keep)
+                keep.append(row)
             reusable[row.item_id] = row
             continue
         if not resume or record is not None:
@@ -308,6 +315,7 @@ def evaluate_artifact(
         state.record_metric(aid, "tool_call_validity", tool_call_validity)
     for ctx_str, pm in perf.items():
         for field, metric in (
+            ("prefill_tps", f"prefill_tps@{ctx_str}"),
             ("decode_tps", f"decode_tps@{ctx_str}"),
             ("peak_vram_mb", f"peak_vram_mb@{ctx_str}"),
             ("load_time_s", f"load_time_s@{ctx_str}"),

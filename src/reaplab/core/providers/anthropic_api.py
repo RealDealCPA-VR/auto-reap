@@ -59,9 +59,17 @@ class AnthropicApiProvider(LLMProvider):
             resp.raise_for_status()
         except httpx.HTTPError as e:
             raise ProviderError(f"Anthropic API call failed: {e}") from e
-        data = resp.json()
-        text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
-        usage = data.get("usage") or {}
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise ProviderError(f"Anthropic API returned non-JSON body: {resp.text[:300]!r}") from e
+        if not isinstance(data, dict):
+            raise ProviderError(f"unexpected Anthropic API response shape: {str(data)[:300]}")
+        content = data.get("content") or []
+        text = "".join(
+            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+        )
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return LLMResponse(
             text=text,
             prompt_tokens=usage.get("input_tokens"),

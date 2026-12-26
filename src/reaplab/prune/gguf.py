@@ -18,6 +18,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -214,6 +215,18 @@ class LlamaCppTools:
         return cls(convert_script=conv, quantize_bin=quant, python_exe=python_exe or sys.executable)
 
 
+def discover_llama_server(explicit: str | Path | None = None) -> Path:
+    """Locate ``llama-server`` with the same secure order as :meth:`LlamaCppTools.discover`:
+    explicit path -> ``LLAMA_SERVER`` env var -> PATH (excluding CWD) -> ``LLAMA_CPP_DIR``
+    and common Windows install folders."""
+    return _resolve_tool(
+        explicit,
+        env_var="LLAMA_SERVER",
+        names=["llama-server.exe", "llama-server"],
+        kind="llama-server binary",
+    )
+
+
 def _run_tool(argv: list[str], *, what: str) -> None:
     """Run one llama.cpp tool; on failure raise a PruneError carrying the output tail."""
     try:
@@ -262,7 +275,11 @@ def convert_to_gguf(
         "--outtype",
         outtype,
     ]
-    _run_tool(argv, what="GGUF conversion")
+    try:
+        _run_tool(argv, what="GGUF conversion")
+    except PruneError:
+        out_path.unlink(missing_ok=True)
+        raise
     if not out_path.exists():
         raise PruneError(
             f"convert_hf_to_gguf.py exited 0 but produced no file at {out_path} -- "
@@ -282,7 +299,11 @@ def quantize(src_gguf: Path, out_path: Path, quant: str, tools: LlamaCppTools) -
         )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     argv = [str(tools.quantize_bin), str(src_gguf), str(out_path), canonical]
-    _run_tool(argv, what=f"Quantization to {canonical}")
+    try:
+        _run_tool(argv, what=f"Quantization to {canonical}")
+    except PruneError:
+        out_path.unlink(missing_ok=True)
+        raise
     if not out_path.exists():
         raise PruneError(f"llama-quantize exited 0 but produced no file at {out_path}.")
     return out_path
@@ -312,12 +333,14 @@ def write_fake_gguf(out_path: Path, seed: str, size_kb: int = 4) -> Path:
 
 
 def detect_quant_from_name(filename: str) -> str | None:
-    """Best-effort quant detection from a GGUF filename (longest match wins).
+    """Best-effort quant detection from a GGUF filename (longest token match wins).
 
     ``"Qwen3-30B-Q4_K_M.gguf" -> "Q4_K_M"``; returns None when nothing matches.
+    Uses separator boundaries so substrings inside unrelated tokens (e.g. ``def32``)
+    do not falsely match ``F32``/``F16``.
     """
     upper = filename.upper().replace("-", "_")
     for quant in sorted(CONFIRMED_QUANTS, key=len, reverse=True):
-        if quant in upper:
+        if re.search(rf"(?:^|[_.]){re.escape(quant)}(?:$|[_.])", upper):
             return quant
     return None

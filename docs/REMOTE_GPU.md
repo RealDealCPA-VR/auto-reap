@@ -62,23 +62,25 @@ reap-lab prune configs/my-sweep.yaml --retention 0.5
 
 (`reap-lab sweep` does the same thing for every retention in the grid — this is just the
 one-at-a-time form.) With `execution_profile: remote`, three files are involved, and they all
-live in **`workspace/prune/`** — not the run directory:
+live under this sweep's run directory (**`workspace/runs/<config_hash>/prune/`**), so a tarball
+from one pack/config can never be mistaken for another:
 
 | Path | What it is |
 |---|---|
-| `workspace\prune\prune_remote_r0.5.sh` | the generated, self-contained bash script (one per retention) |
-| `workspace\prune\REMOTE_STEPS_r0.5.md` | numbered manual instructions, written when `prune.remote.ssh_host` is unset |
-| `workspace\prune\pruned_r0.5.tar.gz` | where reap-lab **expects to find** the tarball you download |
+| `workspace\runs\<config_hash>\prune\prune_remote_r0.5.sh` | the generated, self-contained bash script (one per retention) |
+| `workspace\runs\<config_hash>\prune\REMOTE_STEPS_r0.5.md` | numbered manual instructions, written when `prune.remote.ssh_host` is unset |
+| `workspace\runs\<config_hash>\prune\pruned_r0.5.tar.gz` | where reap-lab **expects to find** the tarball you download |
 
-If `prune.remote.ssh_host` (`user@host`) is set, reap-lab drives the whole flow itself
+If `prune.remote.ssh_host` (`user@host`, plus optional `prune.remote.ssh_port` for non-22
+Vast.ai/RunPod direct SSH ports) is set, reap-lab drives the whole flow itself
 (`ssh`/`scp` subprocesses, logged to `runs/<config_hash>/logs/remote-r0.5.log`). If it is
 unset, the prune stage is marked **`manual`** — not failed — the instructions file is written,
 and the sweep continues with the rest of the grid.
 
-> **Gotcha:** the `workspace/prune/` scratch dir is keyed by *retention only*, not by config
-> hash. If you change your pack and re-run at the same retention, an old
-> `pruned_r0.5.tar.gz` still sitting there will be picked up and extracted as if it belonged to
-> the new config. Delete or rename stale tarballs when you change the pack.
+> **Config-hash safety:** `prune.remote.*` (including `ssh_host`, `ssh_port`, `budget_usd`,
+> and `usd_per_hour`) is excluded from `config_hash()`, so setting `ssh_host` after generating
+> datasets — or renting a second box for another retention — keeps the same run directory and
+> resumes cleanly.
 
 **First, before any of its six numbered steps, the script arms the budget kill switch.** It
 computes `seconds = budget_usd / usd_per_hour × 3600` from your spec (defaults: $75 / $2.50/hr
@@ -140,7 +142,7 @@ This is the part people get wrong. After the remote prune finishes:
    step message and in `REMOTE_STEPS_r0.5.md`):
 
    ```powershell
-   scp user@HOST:reap-work/pruned_r0.5.tar.gz .\workspace\prune\pruned_r0.5.tar.gz
+   scp user@HOST:reap-work/pruned_r0.5.tar.gz .\workspace\runs\<config_hash>\prune\pruned_r0.5.tar.gz
    ```
 
 2. **Destroy the instance** (billing stops here).
@@ -153,7 +155,7 @@ This is the part people get wrong. After the remote prune finishes:
 
    That is the whole resume story. The remote profile short-circuits on two things, in order:
    the extracted checkpoint (`artifacts/<config_hash>/<slug>-r0.5-hf/config.json`) — already
-   done, nothing happens; failing that, the tarball at `workspace\prune\pruned_r0.5.tar.gz` —
+   done, nothing happens; failing that, the tarball at `workspace\runs\<config_hash>\prune\pruned_r0.5.tar.gz` —
    it extracts it, locates the checkpoint inside (a directory with `config.json` **and** at
    least one `*.safetensors`, preferring anything under `pruned_models/`), moves it into the
    artifacts dir, records the manifest, and carries straight on to GGUF conversion, quantization
@@ -176,9 +178,10 @@ All prices are mid-2026 ballparks — check current rates. Any provider that giv
 80 GB CUDA GPU with ~200 GB disk and SSH works; the script is provider-agnostic.
 
 The fully automated path is the same everywhere: once the box is up, put its `user@host` in
-`prune.remote.ssh_host` and run `reap-lab sweep` — reap-lab uploads the script and the
-dataset, runs the prune (piping `HF_TOKEN` over stdin if it is set in your environment),
-downloads the tarball to `workspace\prune\`, and logs every step. The manual lines below are
+`prune.remote.ssh_host` (and its port in `prune.remote.ssh_port`, if non-22) and run
+`reap-lab sweep` — reap-lab uploads the script and the dataset, runs the prune (piping
+`HF_TOKEN` over stdin if it is set in your environment), downloads the tarball to
+`workspace\runs\<config_hash>\prune\`, and logs every step. The manual lines below are
 for when you would rather drive it yourself.
 
 ### Vast.ai — cheapest for scripted one-shots
@@ -197,14 +200,14 @@ vastai show instances                       # wait for 'running', note ssh host/
 
 # upload the script + the calibration dataset folder (paths reap-lab printed)
 ssh -p <PORT> root@<HOST> "mkdir -p reap-work"
-scp -P <PORT> .\workspace\prune\prune_remote_r0.5.sh root@<HOST>:reap-work/prune_remote_r0.5.sh
+scp -P <PORT> .\workspace\runs\<config_hash>\prune\prune_remote_r0.5.sh root@<HOST>:reap-work/prune_remote_r0.5.sh
 scp -P <PORT> -r .\workspace\runs\<config_hash>\data\calibration_dataset root@<HOST>:reap-work/dataset
 
 # run it (this streams the 6 steps; tee if you want a log on the box)
 ssh -p <PORT> root@<HOST> "bash reap-work/prune_remote_r0.5.sh 2>&1 | tee reap-work/prune.log"
 
 # when it prints DONE, pull the tarball to EXACTLY this path, then destroy
-scp -P <PORT> root@<HOST>:reap-work/pruned_r0.5.tar.gz .\workspace\prune\pruned_r0.5.tar.gz
+scp -P <PORT> root@<HOST>:reap-work/pruned_r0.5.tar.gz .\workspace\runs\<config_hash>\prune\pruned_r0.5.tar.gz
 vastai destroy instance <INSTANCE_ID>
 ```
 
@@ -224,7 +227,7 @@ Per-second billing, clean API/CLI (`runpodctl`), consistent images.
 runpodctl create pod --gpuType "NVIDIA H100 80GB HBM3" --imageName "pytorch/pytorch:2.7.1-cuda12.4-cudnn9-runtime" --volumeSize 200
 
 # same three steps as above: scp the script + dataset, ssh to run it, then:
-scp <pod-ssh>:reap-work/pruned_r0.5.tar.gz .\workspace\prune\pruned_r0.5.tar.gz
+scp <pod-ssh>:reap-work/pruned_r0.5.tar.gz .\workspace\runs\<config_hash>\prune\pruned_r0.5.tar.gz
 runpodctl remove pod <POD_ID>              # billing stops here
 ```
 
@@ -235,7 +238,7 @@ Pricing: H100 ≈ **$2.89–3.29/hr** (Secure Cloud), **$1.80–2.40/hr** (Commu
 Fixed VM images, thin single-GPU availability, straightforward REST API; free egress is nice
 for the multi-GB checkpoint download. H100 ≈ **$3.29/hr**. Launch a `gpu_1x_h100` instance
 from console/API, SSH in with your registered key, upload the script + dataset folder, run the
-script, `scp` the tarball back to `workspace\prune\`, terminate the instance.
+script, `scp` the tarball back to `workspace\runs\<config_hash>\prune\`, terminate the instance.
 
 ### Budget math
 
@@ -280,9 +283,10 @@ observer wall-clock) — budget accordingly or start from Cerebras's pre-pruned 
 
 `prune.execution_profile: local-offload` runs REAP on your own machine, letting
 `device_map="auto"` spill expert weights into system RAM (and disk, if you let it). It clones
-reap into `workspace/prune/reap`, builds it with `uv sync`, runs the same prune command the
-remote script runs, and moves the resulting checkpoint into `artifacts/<config_hash>/`. It also
-samples the process tree's resident memory and records the peak in the manifest.
+reap into `workspace/runs/<config_hash>/prune/reap`, builds it with `uv sync`, runs the same
+prune command the remote script runs, and moves the resulting checkpoint into
+`artifacts/<config_hash>/`. It also samples the process tree's resident memory and records the
+peak in the manifest.
 
 > **It refuses to run on Windows.** REAP's locked environment pins vllm (and the CUDA torch
 > build it needs), which publishes no Windows wheels — `uv sync` would fail during resolution,

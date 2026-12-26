@@ -60,8 +60,8 @@ src/reaplab/
     hashing.py   # canonical config_hash, streamed artifact_hash
     state.py     # SQLite job state: claim/complete/fail/manual/resume
     jsonl.py     # schema-validated JSONL read/write/append
-    paths.py     # workspace layout: runs/<hash>/{data,manifests,logs}, artifacts/<hash>/,
-                 #   prune/ (remote scripts + tarballs), reports/, cache/judge/<hash>/, archive/
+    paths.py     # workspace layout: runs/<hash>/{data,manifests,prune,logs}, artifacts/<hash>/,
+                 #   reports/, cache/judge/<hash>/, archive/
   datagen/       # C1: pack-driven generation, dedup/leakage filter, refusal suites, audit sampling
   prune/         # C2: reap runner (local-offload/remote/mock), remote provisioning script-gen, GGUF convert+quant
   evalharness/   # C3: openai-compat runner, scorers (exact/json_schema/tool_call/refusal/judge), perf, judge cache

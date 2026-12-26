@@ -363,3 +363,22 @@ def test_bumping_judge_version_rejudges_instead_of_reusing(env, make_manifest):
     assert rows and all(r.detail.get("judge_version") == "j-bumped" for r in rows)
     # and the results file did not grow duplicates
     assert len(rows) == len(open_ended)
+
+
+def test_prefill_tps_recorded_and_duplicate_rows_deduplicated(env, make_manifest):
+    spec, ws, state, records = env
+    manifest = make_manifest()
+    evaluate_artifact(spec, manifest, records, ws, state)
+    metrics = state.metrics_for(manifest.artifact_id)
+    assert "prefill_tps@4096" in metrics and metrics["prefill_tps@4096"] > 0
+
+    # Simulate a crash that appended a duplicate row to results.jsonl
+    results_path = ws.results_jsonl(spec.config_hash())
+    first_line = results_path.read_text(encoding="utf-8").splitlines()[0]
+    with open(results_path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(first_line + "\n")
+    assert len(read_jsonl(results_path, ItemResult)) == len(records) + 1
+
+    # Resume must deduplicate results.jsonl back to 1:1
+    evaluate_artifact(spec, manifest, records, ws, state, resume=True)
+    assert len(read_jsonl(results_path, ItemResult)) == len(records)

@@ -149,3 +149,52 @@ def test_unknown_backend_rejected():
 def test_bad_threshold_rejected():
     with pytest.raises(ValueError, match="threshold"):
         filter_near_duplicates([], [], threshold=1.5)
+
+
+def test_json_schema_boilerplate_stripped_on_calibration_side_too():
+    from reaplab.core.hashing import canonical_json
+
+    schema = {
+        "type": "object",
+        "required": ["entity", "period", "lines"],
+        "properties": {
+            "entity": {"type": "string"},
+            "period": {"type": "string"},
+            "lines": {"type": "array", "items": {"type": "object"}},
+        },
+    }
+    block = canonical_json(schema)
+    ev = EvalRecord(
+        id="ev-000001",
+        domain="fs_extract",
+        task_type=TaskType.JSON_SCHEMA,
+        json_schema=schema,
+        prompt=f"Extract quarterly balance sheet for Cascade Partners.\nSchema: {block}",
+    )
+    cal = CalibrationRecord(
+        id="cal-000001",
+        domain="fs_extract",
+        prompt=f"Extract annual income statement for Ironwood Holdings.\nSchema: {block}",
+    )
+    kept, report = filter_near_duplicates([ev], [cal], threshold=0.90, backend="fuzzy")
+    assert [r.id for r in kept] == ["ev-000001"]
+    assert report.dropped == []
+
+
+def test_embedding_length_mismatch_raises():
+    class _ShortEmbed(LLMProvider):
+        name = "short-embed"
+
+        def complete(self, prompt, **kw):
+            return LLMResponse(text="")
+
+        def embed(self, texts):
+            return [[1.0, 0.0]]  # always 1 vector even when given 2 texts
+
+    with pytest.raises(ValueError, match="returned 1 vectors for 2 inputs"):
+        filter_near_duplicates(
+            [_ev("ev-1", DISTINCT[0]), _ev("ev-2", DISTINCT[1])],
+            [],
+            backend="embedding",
+            provider=_ShortEmbed(ProviderCfg(kind="mock")),
+        )

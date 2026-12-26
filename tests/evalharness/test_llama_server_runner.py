@@ -89,12 +89,42 @@ def test_build_command_explicit_gpu_layers(make_manifest):
 
 
 def test_missing_binary_is_instructive(make_manifest, monkeypatch):
+    from reaplab.prune import gguf as gguf_mod
+
+    monkeypatch.delenv("LLAMA_SERVER", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_DIR", raising=False)
     monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(gguf_mod, "_common_dirs", lambda: [])
     runner = LlamaServerRunner(RuntimeCfg(kind="llama-server", llama_server_path=None))
     with pytest.raises(RunnerError) as exc:
         runner.build_command(make_manifest(), 4096)
     msg = str(exc.value)
     assert "llama-server not found" in msg and "llama_server_path" in msg
+
+
+def test_discovers_llama_server_from_llama_cpp_dir(make_manifest, monkeypatch, tmp_path):
+    from reaplab.prune import gguf as gguf_mod
+
+    server_bin = tmp_path / "llama-server.exe"
+    server_bin.touch()
+    monkeypatch.delenv("LLAMA_SERVER", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(gguf_mod, "_common_dirs", lambda: [tmp_path])
+    runner = LlamaServerRunner(RuntimeCfg(kind="llama-server", llama_server_path=None))
+    cmd = runner.build_command(make_manifest(), 4096)
+    assert cmd[0] == str(server_bin)
+
+
+def test_llama_server_env_wins_over_path(make_manifest, monkeypatch, tmp_path):
+    env_bin = tmp_path / "custom-llama-server.exe"
+    env_bin.touch()
+    path_bin = tmp_path / "other" / "llama-server.exe"
+    path_bin.parent.mkdir()
+    path_bin.touch()
+    monkeypatch.setenv("LLAMA_SERVER", str(env_bin))
+    monkeypatch.setattr("shutil.which", lambda name: str(path_bin))
+    runner = LlamaServerRunner(RuntimeCfg(kind="llama-server", llama_server_path=None))
+    assert runner.build_command(make_manifest(), 4096)[0] == str(env_bin)
 
 
 def test_start_polls_health_until_ready_then_stop_terminates(make_manifest):
@@ -316,3 +346,42 @@ def test_vram_poller_absent_nvidia_smi_is_none():
     poller.join(timeout=5)  # thread exits on its own
     assert not poller.is_alive()
     assert poller.peak is None
+
+
+def test_vram_poller_skips_na_gpu_lines():
+    def run_cmd(cmd, **kw):
+        return SimpleNamespace(returncode=0, stdout="[N/A]\n24500\n")
+
+    poller = _VramPoller(interval_s=0.01, run_cmd=run_cmd)
+    poller.start()
+    poller.wait_initial(timeout=2.0)
+    poller.stop()
+    poller.join(timeout=2.0)
+    assert poller.peak == 24500.0
+
+
+def test_health_503_loading_does_not_fall_through_to_models(make_manifest):
+    """llama-server answers 503 on /health while loading weights; even if /v1/models
+    returns 200 prematurely, _ready() must keep waiting until /health returns 200."""
+    health_calls = {"n": 0}
+
+    def fake_get(url, timeout=None):
+        if url.endswith("/health"):
+            health_calls["n"] += 1
+            if health_calls["n"] == 1:
+                raise httpx.ConnectError("port free before launch")
+            if health_calls["n"] <= 3:
+                return SimpleNamespace(status_code=503)  # still loading model
+            return SimpleNamespace(status_code=200)
+        # /v1/models answers 200 right after launch even while loading
+        if health_calls["n"] == 1:
+            raise httpx.ConnectError("port free before launch")
+        return SimpleNamespace(status_code=200)
+
+    runner = LlamaServerRunner(
+        _cfg(), popen_factory=FakePopen, http_get=fake_get,
+        sleep=lambda s: None, vram_poll_cmd=_no_nvidia_smi,
+    )
+    runner.start(make_manifest(), 4096)
+    runner.stop()
+    assert health_calls["n"] == 4  # waited through both 503s instead of trusting /v1/models

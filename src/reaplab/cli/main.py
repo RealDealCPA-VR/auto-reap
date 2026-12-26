@@ -7,6 +7,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from reaplab import __version__
@@ -32,12 +33,12 @@ def _load_spec(spec_path: Path):
     try:
         return SweepSpec.from_yaml(spec_path)
     except Exception as e:  # noqa: BLE001
-        console.print(f"[red]Invalid sweep spec {spec_path}:[/red] {e}")
+        console.print(f"[red]Invalid sweep spec {escape(str(spec_path))}:[/red] {escape(str(e))}")
         raise typer.Exit(1) from e
 
 
 def _fail(message: str, code: int = 1) -> None:
-    console.print(f"[red]{message}[/red]")
+    console.print(message, style="red", markup=False)
     raise typer.Exit(code)
 
 
@@ -105,7 +106,10 @@ def doctor(
 
 
 @app.command()
-def generate(spec_path: Path = SPEC_ARG) -> None:
+def generate(
+    spec_path: Path = SPEC_ARG,
+    resume: bool = typer.Option(True, help="Reuse existing datasets for this config hash"),
+) -> None:
     """Generate calibration + eval datasets only (then audit the printed sample)."""
     from reaplab.core.paths import Workspace  # noqa: PLC0415
     from reaplab.core.state import StateDB  # noqa: PLC0415
@@ -118,14 +122,14 @@ def generate(spec_path: Path = SPEC_ARG) -> None:
         # the sweep's StateDB, so a completed datagen stage is reused (and the
         # dataset the user audits is the exact one the sweep will run on)
         with StateDB(workspace.state_db(config_hash)) as state:
-            cal, ev = generate_datasets(spec, workspace, state=state)
+            cal, ev = generate_datasets(spec, workspace, state=state, resume=resume)
     except Exception as e:  # noqa: BLE001
         _fail(f"dataset generation failed: {e}")
         return
-    console.print(f"[green]calibration:[/green] {cal}")
-    console.print(f"[green]eval:[/green] {ev}")
+    console.print(f"[green]calibration:[/green] {escape(str(cal))}")
+    console.print(f"[green]eval:[/green] {escape(str(ev))}")
     sample = workspace.data_dir(config_hash) / AUDIT_SAMPLE_FILENAME
-    console.print(f"[green]audit sample:[/green] {sample}")
+    console.print(f"[green]audit sample:[/green] {escape(str(sample))}")
     console.print("Review the audit sample (PRD M1: a 5% human check) before running the sweep.")
 
 
@@ -192,11 +196,13 @@ def promote(
         _fail(str(e))
         return
     if not result.ok:
-        console.print(f"[red]promotion failed ({result.stage}):[/red] {result.message}")
+        console.print(
+            f"[red]promotion failed ({escape(result.stage)}):[/red] {escape(result.message)}"
+        )
         raise typer.Exit(1)
-    console.print(f"[green]{result.message}[/green]")
+    console.print(result.message, style="green", markup=False)
     if result.decision_page:
-        console.print(f"[green]Decision page:[/green] {result.decision_page}")
+        console.print(f"[green]Decision page:[/green] {escape(str(result.decision_page))}")
 
 
 def _run_sweep(spec_path: Path, *, resume: bool, promote: bool) -> None:
@@ -208,18 +214,19 @@ def _run_sweep(spec_path: Path, *, resume: bool, promote: bool) -> None:
         report_path = run_sweep(spec, resume=resume, promote=promote)
     except NeedsManualStep as e:
         console.print("[yellow]Manual step required (remote prune without ssh_host):[/yellow]")
-        console.print(str(e))
+        console.print(str(e), markup=False)
         raise typer.Exit(2) from e
     except Exception as e:  # noqa: BLE001
         _fail(f"sweep failed: {e}")
         return
-    console.print(f"\n[green]Report:[/green] {report_path}")
+    console.print(f"\n[green]Report:[/green] {escape(str(report_path))}")
 
 
 @app.command()
 def prune(
     spec_path: Path = SPEC_ARG,
     retention: float = typer.Option(..., min=0.01, max=1.0, help="Expert retention, e.g. 0.5"),
+    resume: bool = typer.Option(True, help="Reuse completed prune/convert stages"),
 ) -> None:
     """Prune + convert one retention point (datasets are generated if missing)."""
     from reaplab.core.paths import Workspace  # noqa: PLC0415
@@ -235,20 +242,23 @@ def prune(
         # regenerated (regeneration would silently replace the audited eval set)
         with StateDB(workspace.state_db(config_hash)) as state:
             cal, _ = generate_datasets(spec, workspace, state=state)
-            manifests = build_artifacts(spec, retention, cal, workspace, state)
+            manifests = build_artifacts(spec, retention, cal, workspace, state, resume=resume)
     except NeedsManualStep as e:
         console.print("[yellow]Manual step required:[/yellow]")
-        console.print(str(e))
+        console.print(str(e), markup=False)
         raise typer.Exit(2) from e
     except Exception as e:  # noqa: BLE001
         _fail(f"prune failed: {e}")
         return
     for m in manifests:
-        console.print(f"[green]{m.artifact_id}[/green] -> {m.path}")
+        console.print(f"[green]{escape(m.artifact_id)}[/green] -> {escape(str(m.path))}")
 
 
 @app.command()
-def convert(spec_path: Path = SPEC_ARG) -> None:
+def convert(
+    spec_path: Path = SPEC_ARG,
+    resume: bool = typer.Option(True, help="Reuse completed baseline conversions"),
+) -> None:
     """Build/convert the unpruned baseline GGUF(s) for the quant grid."""
     from reaplab.core.paths import Workspace  # noqa: PLC0415
     from reaplab.core.state import StateDB  # noqa: PLC0415
@@ -259,12 +269,12 @@ def convert(spec_path: Path = SPEC_ARG) -> None:
     workspace = Workspace(spec.workspace).ensure(config_hash)
     try:
         with StateDB(workspace.state_db(config_hash)) as state:
-            manifests = build_baseline(spec, workspace, state)
+            manifests = build_baseline(spec, workspace, state, resume=resume)
     except Exception as e:  # noqa: BLE001
         _fail(f"baseline conversion failed: {e}")
         return
     for m in manifests:
-        console.print(f"[green]{m.artifact_id}[/green] -> {m.path}")
+        console.print(f"[green]{escape(m.artifact_id)}[/green] -> {escape(str(m.path))}")
 
 
 @app.command("eval")
@@ -272,12 +282,14 @@ def eval_cmd(
     spec_path: Path = SPEC_ARG,
     gguf: Path = typer.Option(..., exists=True, help="A GGUF to evaluate against your eval set"),
     artifact_id: str | None = typer.Option(None, help="Label for the results (default: filename)"),
+    resume: bool = typer.Option(True, help="Reuse stored per-item rows matching this GGUF's hash"),
 ) -> None:
     """Evaluate ANY local GGUF against your domain pack's eval set.
 
     The buy-vs-build shortcut: score a pre-pruned community checkpoint first -
     if it clears your bar, you may not need a custom prune run at all.
     """
+    from reaplab.core.hashing import artifact_hash  # noqa: PLC0415
     from reaplab.core.jsonl import read_jsonl  # noqa: PLC0415
     from reaplab.core.paths import Workspace  # noqa: PLC0415
     from reaplab.core.records import ArtifactManifest, EvalRecord  # noqa: PLC0415
@@ -289,21 +301,40 @@ def eval_cmd(
     spec = _load_spec(spec_path)
     config_hash = spec.config_hash()
     workspace = Workspace(spec.workspace).ensure(config_hash)
+    baseline_used: str | None = None
     try:
         # one StateDB for both stages: the eval set the sweep generated (and you
         # audited) is reused as-is, so scores stay comparable across invocations
         with StateDB(workspace.state_db(config_hash)) as state:
             _, eval_path = generate_datasets(spec, workspace, state=state)
             records = read_jsonl(eval_path, EvalRecord)
+            quant = detect_quant_from_name(gguf.name)
             manifest = ArtifactManifest(
                 artifact_id=artifact_id or gguf.stem.lower().replace(" ", "-"),
                 kind="gguf",
                 model_id=spec.model_id,
-                quant=detect_quant_from_name(gguf.name),
+                quant=quant,
                 path=str(gguf),
                 config_hash=config_hash,
+                artifact_hash=artifact_hash(gguf),
             )
-            summary = evaluate_artifact(spec, manifest, records, workspace, state)
+            baseline_responses = None
+            if quant:
+                base_aid = f"baseline-{quant.lower()}"
+                if state.is_done("eval", base_aid):
+                    stored = (state.meta("eval", base_aid).get("summary") or {}).get("responses")
+                    if isinstance(stored, dict) and stored:
+                        baseline_responses = stored
+                        baseline_used = base_aid
+            summary = evaluate_artifact(
+                spec,
+                manifest,
+                records,
+                workspace,
+                state,
+                baseline_responses=baseline_responses,
+                resume=resume,
+            )
     except Exception as e:  # noqa: BLE001
         _fail(f"eval failed: {e}")
         return
@@ -318,10 +349,15 @@ def eval_cmd(
     for key in ("false_refusal_rate", "should_refuse_pass_rate", "tool_call_validity"):
         if summary.get(key) is not None:
             console.print(f"{key}: {summary[key]:.3f}")
-    console.print(
-        "\nNote: open-ended domains score via the judge only when a baseline exists in the same "
-        "sweep; standalone evals use the non-refusal heuristic for those domains."
-    )
+    if baseline_used:
+        console.print(
+            f"\nNote: open-ended domains were judged pairwise against stored `{baseline_used}`."
+        )
+    else:
+        console.print(
+            "\nNote: open-ended domains score via the judge only when a matching-quant baseline "
+            "exists in the same sweep; standalone evals use the non-refusal heuristic for those domains."
+        )
 
 
 @app.command()

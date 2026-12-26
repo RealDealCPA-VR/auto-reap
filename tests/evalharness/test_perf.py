@@ -66,3 +66,17 @@ def test_empty_prompts_get_default():
     responses = [RunnerResponse(text="a", latency_ms=1000.0, completion_tokens=10)]
     pm = capture_perf(StubRunner(responses), 4096, ["", "   "])
     assert pm.decode_tps == 10.0  # one default prompt was substituted and used
+
+
+def test_ignores_bool_and_non_finite_timings():
+    responses = [
+        RunnerResponse(
+            text="a",
+            latency_ms=1000.0,
+            completion_tokens=20,
+            timings={"prompt_per_second": float("nan"), "predicted_per_second": True},
+        )
+    ]
+    pm = capture_perf(StubRunner(responses), 4096, ["p1"])
+    assert pm.prefill_tps is None
+    assert pm.decode_tps == 20.0  # fell back cleanly instead of taking True as 1.0

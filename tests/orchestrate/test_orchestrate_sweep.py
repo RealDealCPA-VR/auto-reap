@@ -334,3 +334,74 @@ def test_missing_matching_quant_baseline_is_not_substituted(harness):
     # and the Q5 candidate was judged without baseline responses; Q4 got them
     assert {"ev-1": "baseline response"} in harness.baseline_responses_seen
     assert None in harness.baseline_responses_seen
+
+
+def test_bumping_judge_version_re_evaluates_candidates_in_run_sweep(harness):
+    """judge.version is excluded from config_hash so bumping it re-judges in place:
+    run_sweep must actually re-invoke evaluate_fn on candidates (not baseline)."""
+    harness.run()
+    assert harness.counts["evaluate"] == 3  # 1 baseline + 2 candidates
+
+    # Same judge.version: full resume, zero evals
+    harness.run()
+    assert harness.counts["evaluate"] == 3
+
+    # Bump judge.version: candidates re-evaluate, baseline stays cached
+    harness.spec.judge.version = "j2"
+    harness.run()
+    assert harness.counts["evaluate"] == 5  # +2 candidates only, baseline skipped
+
+
+def test_recovered_failure_clears_stale_sweep_error(harness):
+    """After a failed retention succeeds on resume, its old sweep:<rkey> failure
+    must be cleared instead of haunting every future report."""
+    harness.fail_retentions = {0.5}
+    md1 = harness.run().read_text(encoding="utf-8")
+    assert "sweep:r0.5" in md1
+
+    harness.fail_retentions = set()
+    md2 = harness.run().read_text(encoding="utf-8")
+    failed_part = md2.split("## Failed configs")[1].split("##")[0]
+    assert "None." in failed_part
+    assert "sweep:r0.5" not in failed_part
+
+
+def test_sweep_no_resume_rebuilds_datasets_and_artifacts_end_to_end(tmp_path):
+    """With the real default mock components, resume=False must genuinely regenerate
+    datasets and rebuild artifacts rather than silently short-circuiting."""
+    from reaplab.cli.demo import build_demo_spec
+    from reaplab.orchestrate import run_sweep
+
+    spec = build_demo_spec(tmp_path / "demo", calibration_size=24, eval_size=24)
+    spec.retention = [0.75]
+    spec.quants = ["Q4_K_M"]
+    run_sweep(spec, resume=True)
+
+    from reaplab.core.paths import Workspace
+
+    ws = Workspace(spec.workspace)
+    ev_path = ws.data_dir(spec.config_hash()) / "eval_v1.jsonl"
+    # Plant a sentinel in eval_v1.jsonl — resume=False MUST overwrite it
+    ev_path.write_text(
+        '{"id":"sentinel","domain":"classify_request","prompt":"p","task_type":"exact","gold":"x"}\n',
+        encoding="utf-8",
+    )
+    run_sweep(spec, resume=False)
+    assert "sentinel" not in ev_path.read_text(encoding="utf-8")
+
+
+def test_re_eval_after_promote_rebuilds_archived_loser_when_judge_version_bumps(harness, tmp_path):
+    """After promote moves losers to workspace/archive/, bumping judge.version must
+    rebuild the missing loser GGUF instead of passing a vanished path to eval."""
+    harness.spec.promote = PromoteCfg(lmstudio_dir=str(tmp_path / "lms"), publisher="reap-lab")
+    harness.run(promote=True)
+    assert harness.counts["build_artifacts"] == 2
+    archived = Path(harness.spec.workspace) / "artifacts" / harness.spec.config_hash() / "r0.5-q4_k_m.gguf"
+    assert not archived.exists()  # moved to archive/
+
+    harness.spec.judge.version = "j2"
+    harness.run()
+    # r0.5 had to be rebuilt because its GGUF was archived and judge.version changed;
+    # r0.75 (winner, still on disk) was NOT rebuilt.
+    assert harness.counts["build_artifacts"] == 3
+    assert archived.exists()

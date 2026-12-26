@@ -62,13 +62,20 @@ class DedupReport(BaseModel):
     dropped: list[DroppedItem] = Field(default_factory=list)
 
 
-def _record_text(record: CalibrationRecord | EvalRecord) -> str:
+def _record_text(
+    record: CalibrationRecord | EvalRecord,
+    domain_schema_json: dict[str, str] | None = None,
+) -> str:
     """Comparison text for one record: prompt minus its own known boilerplate
     (embedded long documents; the domain's repeated schema block), normalized."""
     prompt = record.prompt
     schema = getattr(record, "json_schema", None)
     if schema:
         prompt = prompt.replace(canonical_json(schema), " ")
+    elif domain_schema_json and record.domain in domain_schema_json:
+        # CalibrationRecord carries no json_schema field, so strip the domain's
+        # schema block by domain name for an apples-to-apples leakage check.
+        prompt = prompt.replace(domain_schema_json[record.domain], " ")
     return comparable_text(prompt)
 
 
@@ -82,13 +89,19 @@ def _cosine(a: list[float], b: list[float]) -> float:
 def _embed_all(provider: LLMProvider, texts: list[str], chunk: int = 128) -> list[list[float]]:
     out: list[list[float]] = []
     for i in range(0, len(texts), chunk):
-        part = provider.embed(texts[i : i + chunk])
+        batch = texts[i : i + chunk]
+        part = provider.embed(batch)
         if part is None:
             raise ValueError(
                 "dedup_backend='embedding' needs an embedding-capable provider, but "
                 f"{provider.name!r} cannot embed. Set data.embedding_provider to an "
                 "openai-compat endpoint with an embedding model loaded (e.g. LM Studio at "
                 "http://localhost:1234/v1), or switch data.dedup_backend to 'fuzzy'."
+            )
+        if len(part) != len(batch):
+            raise ValueError(
+                f"embedding provider {provider.name!r} returned {len(part)} vectors for "
+                f"{len(batch)} inputs; cannot align embeddings safely."
             )
         out.extend(part)
     return out
@@ -113,8 +126,13 @@ def filter_near_duplicates(
     if not 0 < threshold <= 1:
         raise ValueError(f"near_dup_threshold must be in (0, 1], got {threshold}")
 
-    eval_texts = [_record_text(r) for r in eval_records]
-    cal_texts = [_record_text(r) for r in calibration_records]
+    domain_schema_json: dict[str, str] = {}
+    for r in eval_records:
+        if r.json_schema and r.domain not in domain_schema_json:
+            domain_schema_json[r.domain] = canonical_json(r.json_schema)
+
+    eval_texts = [_record_text(r, domain_schema_json) for r in eval_records]
+    cal_texts = [_record_text(r, domain_schema_json) for r in calibration_records]
 
     if backend == "embedding":
         if provider is None:

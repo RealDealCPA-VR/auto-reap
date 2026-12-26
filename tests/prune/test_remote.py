@@ -23,6 +23,32 @@ from .helpers import MODEL_ID, make_spec
 HOST = "user@gpu-box"
 
 
+def _find_working_bash() -> str | None:
+    """Return a working bash binary for `bash -n`, skipping broken Windows WSL stubs."""
+    candidates: list[str] = []
+    if profiles.is_windows():
+        for git_bash in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ):
+            if Path(git_bash).is_file():
+                candidates.append(git_bash)
+    which_bash = shutil.which("bash")
+    if which_bash and which_bash not in candidates:
+        candidates.append(which_bash)
+    for bash in candidates:
+        try:
+            probe = subprocess.run(
+                [bash, "-c", "true"], capture_output=True, text=True, timeout=5
+            )
+            if probe.returncode == 0:
+                return bash
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
 def _dataset_dir(calibration_jsonl: Path, tmp_path: Path) -> Path:
     return calib_to_dataset_dir(calibration_jsonl, tmp_path / "dataset")
 
@@ -109,8 +135,10 @@ class TestBudgetKillSwitch:
                 continue  # comments do not expand; "$0"/"$@" in the re-exec are deliberate
             assert not re.search(r"\$\d", line), f"positional-param expansion in: {line}"
 
-    @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
     def test_script_is_valid_bash(self, tmp_path: Path):
+        bash = _find_working_bash()
+        if bash is None:
+            pytest.skip("no working bash available")
         script_path = tmp_path / "prune_remote_r0.5.sh"
         script_path.write_text(
             build_remote_script(make_spec(tmp_path, profile="remote"), 0.625),
@@ -118,7 +146,7 @@ class TestBudgetKillSwitch:
             newline="\n",
         )
         result = subprocess.run(
-            [shutil.which("bash"), "-n", str(script_path)],
+            [bash, "-n", str(script_path)],
             capture_output=True, text=True, encoding="utf-8",
         )
         assert result.returncode == 0, result.stderr
@@ -355,3 +383,58 @@ class TestSshMode:
         monkeypatch.setattr(profiles.subprocess, "run", boom)
         result = RemoteProfile(work_dir=tmp_path / "w").run_prune(spec, 0.5, dataset, out_dir)
         assert result == out_dir
+
+    def test_ssh_port_is_passed_to_ssh_and_scp(self, tmp_path, calibration_jsonl, monkeypatch):
+        spec = make_spec(
+            tmp_path,
+            profile="remote",
+            prune=PruneCfg(
+                execution_profile="remote",
+                remote=RemoteCfg(budget_usd=75.0, usd_per_hour=2.5, ssh_host=HOST, ssh_port=41234),
+            ),
+        )
+        dataset = _dataset_dir(calibration_jsonl, tmp_path)
+        work = tmp_path / "w"
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[0] == "scp" and str(argv[-2]).startswith(f"{HOST}:"):
+                _make_pruned_tar(Path(argv[-1]))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(profiles.subprocess, "run", fake_run)
+        RemoteProfile(work_dir=work).run_prune(spec, 0.5, dataset, tmp_path / "out")
+
+        ssh_calls = [c for c in calls if c[0] == "ssh"]
+        scp_calls = [c for c in calls if c[0] == "scp"]
+        assert all(c[1:3] == ["-p", "41234"] for c in ssh_calls)
+        assert all(c[1:3] == ["-P", "41234"] for c in scp_calls)
+
+    def test_existing_tarball_skips_redundant_ssh_run(self, tmp_path, calibration_jsonl, monkeypatch):
+        spec = self._spec(tmp_path)
+        dataset = _dataset_dir(calibration_jsonl, tmp_path)
+        work = tmp_path / "w"
+        _make_pruned_tar(work / "pruned_r0.5.tar.gz")
+        monkeypatch.setattr(
+            profiles.subprocess,
+            "run",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not re-run SSH")),
+        )
+        out = RemoteProfile(work_dir=work).run_prune(spec, 0.5, dataset, tmp_path / "out")
+        assert (out / "config.json").exists()
+        assert not (work / "extract_r0.5").exists()  # extraction scratch cleaned up
+
+    def test_corrupt_tarball_raises_prune_error_and_cleans_up(self, tmp_path, calibration_jsonl):
+        spec = make_spec(tmp_path, profile="remote")
+        dataset = _dataset_dir(calibration_jsonl, tmp_path)
+        work = tmp_path / "w"
+        work.mkdir()
+        (work / "pruned_r0.5.tar.gz").write_bytes(b"not a valid gzip tarball")
+        with pytest.raises(PruneError, match="Could not extract"):
+            RemoteProfile(work_dir=work).run_prune(spec, 0.5, dataset, tmp_path / "out")
+        assert not (work / "extract_r0.5").exists()
+
+    def test_redact_scrubs_raw_hf_token_from_env(self, monkeypatch):
+        monkeypatch.setenv("HF_TOKEN", "hf_supersecret987")
+        assert "hf_supersecret987" not in profiles.redact("bearer hf_supersecret987 leaked")

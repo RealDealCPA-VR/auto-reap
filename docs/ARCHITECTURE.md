@@ -83,6 +83,9 @@ workspace/
       eval_v1_audit_sample.md     stratified ~5% human-audit sample (`reap-lab audit` prints it)
       calibration_dataset/        data.jsonl in REAP's `messages` column format (uploaded to the GPU box)
     manifests/<artifact_id>.json  one ArtifactManifest per built artifact
+    prune/                        REAP scratch for THIS config: generated remote script
+                                  (prune_remote_r<ret>.sh), REMOTE_STEPS_r<ret>.md,
+                                  downloaded pruned_r<ret>.tar.gz, local-offload reap clone
     state.db                    resumable job state (SQLite; stages + metrics)
     results.jsonl               per-item scoring results (ItemResult, append-only)
     logs/                       subprocess logs (prune, convert, llama-server, remote ssh/scp)
@@ -91,10 +94,6 @@ workspace/
     <slug>-r<ret>-bf16.gguf       intermediate, shared across the quant grid
     <slug>-r<ret>-<quant>.gguf    the candidates
     baseline/<slug>-baseline-<quant>.gguf   unpruned baselines (+ their bf16 intermediate)
-  prune/                        REAP scratch, NOT per-config: the generated remote script
-                                (prune_remote_r<ret>.sh), its REMOTE_STEPS_r<ret>.md, the
-                                downloaded pruned_r<ret>.tar.gz, extraction scratch, and the
-                                local-offload reap clone — see REMOTE_GPU.md
   reports/                      sweep-<config_hash>.md + decision-<artifact>-<hash>.md
   cache/judge/<config_hash>/    LLM-judge cache, keyed sha256(item_id, artifact_hash, judge_version)
   archive/                      evaluated non-winners, MOVED here on promote (never deleted)
@@ -159,6 +158,9 @@ Two properties are deliberate, and they are what make the workspace safe to reus
 | `min_free_disk_gb` | a guard, not an input |
 | `gates.*` | gates **re-rank existing measurements**. Tuning a threshold must not orphan a $45 sweep — edit `gates:` and re-run `reap-lab report`; it re-applies them to the stored summaries and re-picks the winner, with no new work. |
 | `runtime.port`, `runtime.llama_server_path` | local plumbing. The port a server binds to, and where the binary lives, cannot change a score. (`runtime.kind`, `contexts`, `gpu_layers`, `base_url`, `model` **are** hashed — they can.) |
+| `prune.remote.*`, `prune.convert_script`, `prune.llama_quantize` | execution plumbing. Renting a new SSH host/port, adjusting `budget_usd`/`usd_per_hour`, or moving llama.cpp binaries cannot change the pruned artifact — setting `ssh_host` after generating datasets must resume, not orphan the run. |
+| `judge.version` | bumping `judge.version` re-judges open-ended items in place without regenerating datasets or rebuilding artifacts. |
+| `*.timeout_s` | provider request timeouts do not change outputs. |
 
 The contract: **same config hash → same datasets, artifacts, and scores.** Anything material
 (model, retention grid, quants, seeds, pack content, generator, judge, data sizes, prune
@@ -269,8 +271,8 @@ Determinism: temperature 0 wherever the task allows, fixed seeds, and pinned run
 versions recorded in the manifest (PRD FR-3.5). Judge results are cached on disk under
 `cache/judge/<config_hash>/`, keyed `sha256(item_id, artifact_hash, judge_version)` — a cache
 hit never calls the provider, so re-runs cost nothing. Bump `judge.version` in the spec to
-invalidate (note that `judge.version` is part of the config hash, so bumping it also starts a
-fresh run directory).
+invalidate (note that `judge.version` is excluded from the config hash, so bumping it
+re-judges open-ended items in place without regenerating datasets or rebuilding artifacts).
 
 ## Windows-first notes
 

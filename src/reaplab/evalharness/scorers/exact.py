@@ -60,12 +60,16 @@ def as_measure(text: str) -> tuple[float, str | None] | None:
     core = re.sub(r"[,\s]", "", s)
     core = _TRAILING_UNIT_WORDS.sub("", core)
     core = core.strip(_CURRENCY_SYMBOLS + "%")
+    # Handle currency symbols placed after a leading sign, e.g. "-$100" -> "-100"
+    if len(core) >= 2 and core[0] in "+-" and core[1] in _CURRENCY_SYMBOLS:
+        core = core[0] + core[1:].lstrip(_CURRENCY_SYMBOLS)
     if not _NUM_RE.match(core):
         return None
     try:
-        return float(core), unit
+        val = float(core)
     except ValueError:
         return None
+    return (val, unit) if math.isfinite(val) else None
 
 
 def as_number(text: str) -> float | None:
@@ -94,7 +98,11 @@ class ExactScorer:
         if g_measure is not None and w_measure is not None:
             g_num, g_unit = g_measure
             w_num, w_unit = w_measure
-            if g_unit is not None and w_unit is not None and g_unit != w_unit:
+            if (
+                g_unit == "mixed"
+                or w_unit == "mixed"
+                or (g_unit is not None and w_unit is not None and g_unit != w_unit)
+            ):
                 return 0.0, False, {
                     "numeric_match": False, "unit_mismatch": True,
                     "got": g_num, "want": w_num, "got_unit": g_unit, "want_unit": w_unit,

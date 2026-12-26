@@ -47,7 +47,11 @@ class MockProvider(LLMProvider):
         Recognizes the evalharness judge-prompt shape (Response A: / Response B:)
         and votes for the more substantive answer: refusals and near-empty replies
         lose, close lengths tie. Returns None for non-judge prompts."""
-        if "Response A:" not in prompt or "Response B:" not in prompt:
+        if (
+            "Response A:" not in prompt
+            or "Response B:" not in prompt
+            or "Which response is better?" not in prompt
+        ):
             return None
         try:
             _, rest = prompt.split("Response A:", 1)

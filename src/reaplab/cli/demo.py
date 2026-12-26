@@ -100,6 +100,7 @@ def build_demo_spec(workspace: Path, calibration_size: int, eval_size: int) -> S
     """Assemble the all-mock demo sweep. The domain-regression gate is loosened to
     12 pts (production default: 5) because demo-sized eval sets (~20 items/domain)
     carry sampling noise a real overnight run doesn't."""
+    workspace = workspace.resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     pack_path = workspace / "demo-pack.yaml"
     pack_path.write_text(DEMO_PACK_YAML, encoding="utf-8")
@@ -140,11 +141,15 @@ def run_demo(
     )
     spec = build_demo_spec(workspace, calibration_size, eval_size)
     # Also drop the sweep YAML so users can see exactly what a spec looks like.
+    # Use sibling pack filename so demo-sweep.yaml resolves whether invoked from CWD
+    # or from inside the demo directory (content hash is identical either way).
     spec_path = workspace / "demo-sweep.yaml"
     import yaml  # noqa: PLC0415
 
+    dumped = spec.model_dump(mode="json", exclude_none=True)
+    dumped["domain_pack"] = "demo-pack.yaml"
     spec_path.write_text(
-        yaml.safe_dump(spec.model_dump(mode="json", exclude_none=True), sort_keys=False),
+        yaml.safe_dump(dumped, sort_keys=False),
         encoding="utf-8",
     )
 

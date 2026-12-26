@@ -89,11 +89,13 @@ def write_audit_sample(
                 lines.append(f"### {r.id} — {r.task_type.value}, {r.difficulty.value}")
                 if r.tags:
                     lines.append(f"**Tags:** {', '.join(r.tags)}")
+                preview = _preview(r.prompt)
+                fence = "````" if "```" in preview else "```"
                 lines.append("")
                 lines.append("**Prompt:**")
-                lines.append("```")
-                lines.append(_preview(r.prompt))
-                lines.append("```")
+                lines.append(fence)
+                lines.append(preview)
+                lines.append(fence)
                 if r.gold is not None:
                     lines.append(f"**Gold:** `{_preview(r.gold)}`")
                 if r.rubric:

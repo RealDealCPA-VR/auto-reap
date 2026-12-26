@@ -263,3 +263,17 @@ def test_result_model_shape(spec, winner_manifest, report_path, ws):
     assert isinstance(result, PromotionResult)
     dumped = result.model_dump()
     assert set(dumped) == {"ok", "stage", "message", "dest_path", "decision_page"}
+
+
+def test_split_command_handles_equals_quoted_flag_on_windows():
+    tokens = split_command(r'smoke.exe --path="C:\My Models\m.gguf" --model="{model}"', windows=True)
+    assert tokens == ["smoke.exe", r"--path=C:\My Models\m.gguf", "--model={model}"]
+    with pytest.raises(ValueError, match="quotation"):
+        split_command('smoke.exe --x="unterminated', windows=True)
+
+
+def test_whitespace_only_smoke_command_treated_as_unset(spec, winner_manifest, report_path, ws):
+    spec.promote.smoke_command = "   "
+    result = promote_winner(spec, winner_manifest, report_path, ws)
+    assert result.ok
+    assert "Smoke test passed" not in result.message

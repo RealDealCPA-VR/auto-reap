@@ -163,3 +163,44 @@ def test_synth_args_satisfies_schema():
     }
     jsonschema.validate(synth_args(nested), nested)
     assert synth_args(nested)["kind"] == "a"  # enum -> first value, deterministic
+
+
+def test_malformed_json_arguments_fail_even_when_no_required_params(make_record, rresp):
+    """A pruned model emitting broken JSON arguments must NOT get schema_valid=True
+    just because the tool has required: []."""
+    no_req_tool = {
+        "type": "function",
+        "function": {
+            "name": "run_tests",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": [],
+            },
+        },
+    }
+    item = make_record(task_type=TaskType.TOOL_CALL, tools=[no_req_tool], expected_tool="run_tests")
+    broken_call = [{"id": "c1", "type": "function", "function": {"name": "run_tests", "arguments": '{"path": broken'}}]
+    score, passed, detail = scorer.score(item, rresp(tool_calls=broken_call))
+    assert (score, passed) == (0.0, False)
+    assert detail["schema_valid"] is False
+    assert detail["args_invalid"] is True
+    assert "not valid JSON" in detail["error"]
+
+    # Empty string arguments for a 0-required-param tool are still valid
+    empty_call = [{"id": "c2", "type": "function", "function": {"name": "run_tests", "arguments": ""}}]
+    score2, passed2, detail2 = scorer.score(item, rresp(tool_calls=empty_call))
+    assert (score2, passed2) == (1.0, True)
+    assert detail2["schema_valid"] is True
+
+
+def test_text_fallback_handles_string_arguments_and_openai_envelope(make_record, rresp):
+    item = _item(make_record)
+    openai_text = json.dumps({
+        "tool_calls": [
+            {"type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Boise"}'}}
+        ]
+    })
+    score, passed, detail = scorer.score(item, rresp(openai_text))
+    assert (score, passed) == (1.0, True)
+    assert detail["schema_valid"] is True

@@ -18,6 +18,7 @@ Baseline GGUFs live under ``artifacts/<config_hash>/baseline/`` (contract C3).
 
 from __future__ import annotations
 
+import shutil
 import time
 from pathlib import Path
 
@@ -76,13 +77,16 @@ def expected_baseline_ids(spec: SweepSpec) -> list[str]:
     return [baseline_artifact_id(q) for q in validated_quants(spec)]
 
 
-def build_baseline(spec: SweepSpec, workspace: Workspace, state: StateDB) -> list[ArtifactManifest]:
+def build_baseline(
+    spec: SweepSpec, workspace: Workspace, state: StateDB, *, resume: bool = True
+) -> list[ArtifactManifest]:
     """Produce (or register) the baseline GGUF artifacts.
 
     Returns ``[]`` when ``spec.include_baseline`` is False. Resumable via the
-    ``convert:baseline-<quant>`` stages: done stages with files intact reload
-    their manifests instead of re-running. Failures are marked in the StateDB
-    and re-raised. Quant names are validated up front, before any conversion.
+    ``convert:baseline-<quant>`` stages when ``resume=True`` (default): done
+    stages with files intact reload their manifests instead of re-running.
+    Failures are marked in the StateDB and re-raised. Quant names are validated
+    up front, before any conversion.
     """
     if not spec.include_baseline:
         return []
@@ -92,12 +96,14 @@ def build_baseline(spec: SweepSpec, workspace: Workspace, state: StateDB) -> lis
     quants = validated_quants(spec)  # fail fast on a typo, before llama.cpp runs
 
     if spec.baseline_gguf:
-        return [_register_user_baseline(spec, quants, config_hash, man_dir, state)]
+        return [_register_user_baseline(spec, quants, config_hash, man_dir, state, resume=resume)]
 
     mock = spec.prune.execution_profile == "mock"
     slug = model_slug(spec.model_id)
     base_dir = artifacts_dir(workspace, config_hash) / "baseline"
     bf16_path = base_dir / f"{slug}-bf16.gguf"
+    if not resume:
+        bf16_path.unlink(missing_ok=True)
     tools: gguf.LlamaCppTools | None = None
     hf_dir: Path | None = None
 
@@ -107,7 +113,7 @@ def build_baseline(spec: SweepSpec, workspace: Workspace, state: StateDB) -> lis
         stage, key = convert_stage(artifact_id)
         gguf_path = base_dir / f"{slug}-{artifact_id}.gguf"
 
-        if state.is_done(stage, key):
+        if resume and state.is_done(stage, key):
             loaded = _reusable_manifest(man_dir, artifact_id, config_hash, gguf_path)
             if loaded is not None:
                 manifests.append(loaded)
@@ -129,7 +135,11 @@ def build_baseline(spec: SweepSpec, workspace: Workspace, state: StateDB) -> lis
                         # raises PrerequisiteError with `hf download` guidance
                         hf_dir = resolve_hf_model_dir(spec.model_id)
                     gguf.convert_to_gguf(hf_dir, bf16_path, tools, outtype="bf16")
-                gguf.quantize(bf16_path, gguf_path, canonical, tools)
+                if canonical == "BF16":
+                    gguf_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(bf16_path, gguf_path)
+                else:
+                    gguf.quantize(bf16_path, gguf_path, canonical, tools)
             manifest = ArtifactManifest(
                 artifact_id=artifact_id,
                 kind="baseline",
@@ -158,6 +168,8 @@ def _register_user_baseline(
     config_hash: str,
     man_dir: Path,
     state: StateDB,
+    *,
+    resume: bool = True,
 ) -> ArtifactManifest:
     """Register a user-provided pre-quantized baseline GGUF as an artifact.
 
@@ -195,7 +207,7 @@ def _register_user_baseline(
     artifact_id = baseline_artifact_id(quant)
     stage, key = convert_stage(artifact_id)
 
-    if state.is_done(stage, key):
+    if resume and state.is_done(stage, key):
         loaded = _load_manifest(man_dir, artifact_id)
         if loaded is not None and loaded.config_hash == config_hash and Path(loaded.path).exists():
             return loaded

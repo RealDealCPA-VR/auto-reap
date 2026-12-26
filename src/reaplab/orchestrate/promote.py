@@ -63,26 +63,46 @@ def split_command(command: str, windows: bool | None = None) -> list[str]:
 
     ``shlex.split`` in its default POSIX mode treats ``\\`` as an escape, so a
     Windows path (``C:\\tools\\smoke.exe``) comes out as ``C:toolssmoke.exe`` and
-    the command can never be found. Windows therefore splits with
-    ``posix=False`` — which keeps quote characters *inside* the tokens
-    (``"C:\\Program Files\\smoke.exe"`` stays quoted and would still fail
-    ``subprocess.run``), so one surrounding pair of matching quotes is stripped
-    from each token afterwards.
+    the command can never be found. Meanwhile ``shlex.split(..., posix=False)``
+    splits mid-token quoted flags like ``--path="C:\\My Models\\m.gguf"`` at the
+    space. On Windows we therefore parse quotes directly while keeping backslashes
+    literal, supporting both ``"C:\\Program Files\\..."`` and
+    ``--flag="C:\\My Models\\..."``.
 
     Placeholder substitution ({model}/{path}) happens AFTER splitting, so a
     substituted path containing spaces stays a single argv token.
     """
     if windows is None:
         windows = os.name == "nt"
-    tokens = shlex.split(command, posix=not windows)
     if not windows:
-        return tokens
-    stripped: list[str] = []
-    for token in tokens:
-        if len(token) >= 2 and token[0] in ('"', "'") and token[-1] == token[0]:
-            token = token[1:-1]
-        stripped.append(token)
-    return stripped
+        return shlex.split(command, posix=True)
+
+    tokens: list[str] = []
+    cur: list[str] = []
+    in_token = False
+    quote: str | None = None
+    for ch in command:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            in_token = True
+        elif ch.isspace():
+            if in_token:
+                tokens.append("".join(cur))
+                cur = []
+                in_token = False
+        else:
+            cur.append(ch)
+            in_token = True
+    if quote is not None:
+        raise ValueError("No closing quotation")
+    if in_token:
+        tokens.append("".join(cur))
+    return tokens
 
 
 def _archive_losers(
@@ -240,10 +260,13 @@ def promote_winner(
             ),
         )
 
+    tmp_dest = dest.with_suffix(dest.suffix + ".tmp")
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        shutil.copy2(src, tmp_dest)
+        tmp_dest.replace(dest)
     except OSError as e:
+        tmp_dest.unlink(missing_ok=True)
         return PromotionResult(
             ok=False,
             stage="copy",
@@ -254,12 +277,13 @@ def promote_winner(
         )
 
     # Smoke test -------------------------------------------------------------
+    smoke_cmd = (spec.promote.smoke_command or "").strip()
     smoke_ok = True
     smoke_status = "Not configured (`promote.smoke_command` unset)."
-    if spec.promote.smoke_command:
+    if smoke_cmd:
         model_key = f"{publisher}/{model_name}"
         try:
-            tokens = split_command(spec.promote.smoke_command)
+            tokens = split_command(smoke_cmd)
         except ValueError as e:
             smoke_ok = False
             smoke_status = f"FAILED — could not parse smoke_command: {e}"
@@ -299,7 +323,7 @@ def promote_winner(
         spec, manifest, report_path, workspace, dest, gates, rationale, smoke_status
     )
 
-    if spec.promote.smoke_command and not smoke_ok:
+    if smoke_cmd and not smoke_ok:
         return PromotionResult(
             ok=False,
             stage="smoke",
@@ -317,7 +341,7 @@ def promote_winner(
         archived = _archive_losers(workspace, src, losers)
 
     message = f"Promoted {manifest.artifact_id} to {dest}."
-    if spec.promote.smoke_command:
+    if smoke_cmd:
         message += " Smoke test passed."
     if archived:
         message += f" Archived {archived} loser GGUF(s) to {workspace.archive}."

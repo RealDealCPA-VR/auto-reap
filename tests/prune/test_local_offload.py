@@ -271,3 +271,31 @@ def test_no_test_fakes_windows_by_mutating_os_name():
         if needle in line.replace("profiles.", "")
     ]
     assert not offenders, f"patch profiles.is_windows instead of os.name: {offenders}"
+
+
+def test_local_offload_replaces_existing_partial_out_dir(
+    tmp_path: Path, monkeypatch, hf_cache_with_model, calibration_jsonl
+):
+    """A leftover empty/partial out_dir must be replaced, not nested under out_dir/<name>/."""
+    spec = make_spec(tmp_path, profile="local-offload")
+    dataset = calib_to_dataset_dir(calibration_jsonl, tmp_path / "dataset")
+    work = tmp_path / "prune-work"
+    repo = work / "reap"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "stale.tmp").write_text("partial", encoding="utf-8")  # no config.json
+    monkeypatch.setattr(profiles.shutil, "which", lambda name: name)
+
+    def fake_run_logged(argv, *, cwd, log_path, track_peak_mem=False):
+        if "prune.py" in " ".join(argv):
+            ckpt = repo / "pruned_models" / "reap-42-0.5"
+            ckpt.mkdir(parents=True)
+            (ckpt / "config.json").write_text(json.dumps({"num_experts": 64}), encoding="utf-8")
+            (ckpt / "model.safetensors").write_bytes(b"\x00" * 16)
+        return None
+
+    monkeypatch.setattr(profiles, "_run_logged", fake_run_logged)
+    result = LocalOffloadProfile(work_dir=work).run_prune(spec, 0.5, dataset, out_dir)
+    assert result == out_dir
+    assert (out_dir / "config.json").exists()
+    assert not (out_dir / "reap-42-0.5").exists()

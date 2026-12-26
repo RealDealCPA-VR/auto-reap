@@ -110,3 +110,19 @@ def test_missing_schema_is_dataset_error(make_record, rresp):
     score, passed, detail = scorer.score(item, rresp(GOLD))
     assert (score, passed) == (0.0, False)
     assert "json_schema" in detail["error"]
+
+
+def test_top_level_array_schema_compares_against_gold(make_record, rresp):
+    arr_schema = {"type": "array", "items": {"type": "string"}}
+    item = make_record(
+        task_type=TaskType.JSON_SCHEMA,
+        json_schema=arr_schema,
+        gold=json.dumps(["alpha", "beta"]),
+    )
+    score_wrong, passed_wrong, detail_wrong = scorer.score(item, rresp(json.dumps(["wrong"])))
+    assert (score_wrong, passed_wrong) == (0.5, False)
+    assert detail_wrong["schema_valid"] is True and detail_wrong["gold_match"] is False
+
+    score_ok, passed_ok, detail_ok = scorer.score(item, rresp(json.dumps(["alpha", "beta"])))
+    assert (score_ok, passed_ok) == (1.0, True)
+    assert detail_ok["gold_match"] is True

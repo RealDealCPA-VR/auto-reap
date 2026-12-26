@@ -21,7 +21,6 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-import shutil
 import subprocess
 import threading
 import time
@@ -121,12 +120,17 @@ def _chat_completion(
             "Is the server still running and the model loaded?"
         ) from e
     latency_ms = (time.monotonic() - t0) * 1000.0
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise RunnerError(f"non-JSON response from {base_url}: {resp.text[:300]!r}") from e
     try:
         message = data["choices"][0]["message"]
-    except (KeyError, IndexError) as e:
+        if not isinstance(message, dict):
+            raise TypeError("message is not an object")
+    except (KeyError, IndexError, TypeError) as e:
         raise RunnerError(f"unexpected response shape from {base_url}: {str(data)[:300]}") from e
-    usage = data.get("usage") or {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     timings = data.get("timings") if isinstance(data.get("timings"), dict) else None
     return RunnerResponse(
         text=message.get("content") or "",
@@ -268,25 +272,44 @@ class _VramPoller(threading.Thread):
         self._run_cmd = run_cmd
         # NOTE: must not be named _stop -- that would shadow threading.Thread._stop
         self._stop_event = threading.Event()
+        self._initial_done = threading.Event()
 
     def run(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                proc = self._run_cmd(
-                    ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                values = [float(line.strip()) for line in (proc.stdout or "").splitlines() if line.strip()]
-                if values:
-                    sample = max(values)
-                    self.peak = sample if self.peak is None else max(self.peak, sample)
-            except (FileNotFoundError, OSError):
-                return  # no nvidia-smi on this box: peak_vram stays None
-            except Exception:  # noqa: BLE001 - a bad sample must never kill the eval
-                pass
-            self._stop_event.wait(self.interval_s)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    proc = self._run_cmd(
+                        ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if getattr(proc, "returncode", 0) == 0:
+                        values: list[float] = []
+                        for line in (proc.stdout or "").splitlines():
+                            token = line.strip()
+                            if not token:
+                                continue
+                            try:
+                                values.append(float(token))
+                            except ValueError:
+                                continue  # e.g. "[N/A]" on a secondary GPU
+                        if values:
+                            sample = max(values)
+                            self.peak = sample if self.peak is None else max(self.peak, sample)
+                except (FileNotFoundError, OSError):
+                    return  # no nvidia-smi on this box: peak_vram stays None
+                except Exception:  # noqa: BLE001 - a bad sample must never kill the eval
+                    pass
+                finally:
+                    self._initial_done.set()
+                self._stop_event.wait(self.interval_s)
+        finally:
+            self._initial_done.set()
+
+    def wait_initial(self, timeout: float = 1.5) -> None:
+        """Wait briefly for the first nvidia-smi sample so fast perf probes don't miss it."""
+        self._initial_done.wait(timeout=timeout)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -349,16 +372,22 @@ class LlamaServerRunner(ModelRunner):
         return f"http://127.0.0.1:{self.cfg.port}/v1"
 
     def _server_binary(self) -> str:
-        path = self.cfg.llama_server_path or shutil.which("llama-server")
-        if not path:
+        if self.cfg.llama_server_path:
+            return self.cfg.llama_server_path
+        from reaplab.prune.errors import ToolNotFoundError  # noqa: PLC0415
+        from reaplab.prune.gguf import discover_llama_server  # noqa: PLC0415
+
+        try:
+            return str(discover_llama_server())
+        except ToolNotFoundError:
             raise RunnerError(
                 "llama-server not found. Download a llama.cpp release zip for Windows "
                 "(llama-<tag>-bin-win-cuda-12.4-x64.zip PLUS cudart-llama-bin-win-cuda-12.4-x64.zip, "
-                "unzipped into one folder), then set runtime.llama_server_path in your sweep YAML "
-                "or add the folder to PATH. Alternatively set runtime.kind to 'openai-compat' and "
-                "point base_url at a server you already run (LM Studio: http://localhost:1234/v1)."
-            )
-        return path
+                "unzipped into one folder), then set runtime.llama_server_path in your sweep YAML, "
+                "set LLAMA_SERVER / LLAMA_CPP_DIR, or add the folder to PATH. Alternatively set "
+                "runtime.kind to 'openai-compat' and point base_url at a server you already run "
+                "(LM Studio: http://localhost:1234/v1)."
+            ) from None
 
     def build_command(self, manifest: ArtifactManifest, context: int) -> list[str]:
         """The exact argv used to launch llama-server (exposed for tests/doctor)."""
@@ -375,15 +404,21 @@ class LlamaServerRunner(ModelRunner):
         return cmd
 
     def _ready(self) -> bool:
-        for url in (f"http://127.0.0.1:{self.cfg.port}/health", f"{self.base_url}/models"):
-            try:
-                if self._http_get(url, timeout=5.0).status_code == 200:
-                    return True
-            except httpx.HTTPError:
-                continue
-            except Exception:  # noqa: BLE001 - injected stubs may raise other transports
-                continue
-        return False
+        health_url = f"http://127.0.0.1:{self.cfg.port}/health"
+        try:
+            resp = self._http_get(health_url, timeout=5.0)
+            if resp.status_code == 200:
+                return True
+            if resp.status_code == 503:
+                # llama-server explicitly returns 503 while still loading weights; do
+                # NOT fall through to /v1/models (which can return 200 prematurely).
+                return False
+        except Exception:  # noqa: BLE001 - transport errors fall through to /v1/models
+            pass
+        try:
+            return self._http_get(f"{self.base_url}/models", timeout=5.0).status_code == 200
+        except Exception:  # noqa: BLE001
+            return False
 
     def start(self, manifest: ArtifactManifest, context: int) -> None:
         self.stop()  # idempotent: never leak a previous server
@@ -408,30 +443,34 @@ class LlamaServerRunner(ModelRunner):
         except (FileNotFoundError, OSError) as e:
             raise RunnerError(f"failed to launch llama-server ({cmd[0]}): {e}") from e
         deadline = t0 + self.HEALTH_TIMEOUT_S
-        while True:
-            if self._proc.poll() is not None:
-                code = self._proc.returncode
-                self._proc = None
-                raise RunnerError(
-                    f"llama-server exited with code {code} before becoming healthy. "
-                    f"Common causes: bad GGUF path ({manifest.path}), not enough VRAM for "
-                    f"context {context}, or port {self.cfg.port} already in use. "
-                    "Run the command by hand to see its output: " + " ".join(cmd)
-                )
-            if self._ready():
-                break
-            if time.monotonic() > deadline:
-                self.stop()
-                raise RunnerError(
-                    f"llama-server did not become healthy within {self.HEALTH_TIMEOUT_S:.0f}s "
-                    f"(model {manifest.path}, context {context}). Large models can be slow to "
-                    "load; raise LlamaServerRunner.HEALTH_TIMEOUT_S or check VRAM with nvidia-smi."
-                )
-            self._sleep(self.POLL_INTERVAL_S)
+        try:
+            while True:
+                if self._proc.poll() is not None:
+                    code = self._proc.returncode
+                    self._proc = None
+                    raise RunnerError(
+                        f"llama-server exited with code {code} before becoming healthy. "
+                        f"Common causes: bad GGUF path ({manifest.path}), not enough VRAM for "
+                        f"context {context}, or port {self.cfg.port} already in use. "
+                        "Run the command by hand to see its output: " + " ".join(cmd)
+                    )
+                if self._ready():
+                    break
+                if time.monotonic() > deadline:
+                    raise RunnerError(
+                        f"llama-server did not become healthy within {self.HEALTH_TIMEOUT_S:.0f}s "
+                        f"(model {manifest.path}, context {context}). Large models can be slow to "
+                        "load; raise LlamaServerRunner.HEALTH_TIMEOUT_S or check VRAM with nvidia-smi."
+                    )
+                self._sleep(self.POLL_INTERVAL_S)
+        except BaseException:
+            self.stop()
+            raise
         self.load_time_s = time.monotonic() - t0
         self._peak_vram_mb = None  # fresh server, fresh peak
         self._poller = _VramPoller(run_cmd=self._vram_poll_cmd)
         self._poller.start()
+        self._poller.wait_initial(timeout=1.5)
 
     def stop(self) -> None:
         if self._poller is not None:
@@ -661,8 +700,10 @@ class MockRunner(ModelRunner):
                 obj = None
         if obj is None:
             obj = synth_args(schema)
-        if correct or not isinstance(obj, dict):
+        if correct:
             return json.dumps(obj)
+        if not isinstance(obj, dict):
+            return json.dumps({"unexpected": True})
         wrong = dict(obj)
         required = list(schema.get("required", [])) or list(wrong.keys())
         if required:

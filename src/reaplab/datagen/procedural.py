@@ -177,14 +177,20 @@ def _string_for(prop: str, rng: Random) -> str:
 
 def _instance_from_schema(schema: dict[str, Any], rng: Random, prop: str = "", depth: int = 0) -> Any:
     """Synthesize an instance that validates against a (simple) JSON schema:
-    object/array/string/number/integer/boolean/enum. Depth-limited defensively."""
+    object/array/string/number/integer/boolean/null/enum/const + basic bounds.
+    Depth-limited defensively."""
     if depth > 6:
         return _string_for(prop, rng)
-    if "enum" in schema:
+    if "const" in schema:
+        return schema["const"]
+    if "enum" in schema and schema["enum"]:
         return rng.choice(list(schema["enum"]))
     stype = schema.get("type", "string")
     if isinstance(stype, list):
-        stype = stype[0]
+        non_null = [t for t in stype if t != "null"]
+        stype = non_null[0] if non_null else "null"
+    if stype == "null":
+        return None
     if stype == "object":
         props: dict[str, Any] = schema.get("properties", {})
         required = list(schema.get("required", props.keys()))
@@ -199,17 +205,42 @@ def _instance_from_schema(schema: dict[str, Any], rng: Random, prop: str = "", d
         return out
     if stype == "array":
         item_schema = schema.get("items", {"type": "string"})
-        return [
-            _instance_from_schema(item_schema, rng, prop=prop, depth=depth + 1)
-            for _ in range(rng.randint(2, 4))
-        ]
+        min_items = int(schema.get("minItems", 2))
+        max_items = int(schema.get("maxItems", max(4, min_items)))
+        lo = max(0, min(min_items, max_items))
+        hi = max(lo, max_items)
+        n = rng.randint(lo, min(hi, lo + 2))
+        return [_instance_from_schema(item_schema, rng, prop=prop, depth=depth + 1) for _ in range(n)]
     if stype == "number":
-        return round(rng.uniform(-50_000, 250_000), 2)
+        lo = schema.get("minimum", -50_000.0)
+        hi = schema.get("maximum", 250_000.0)
+        if "exclusiveMinimum" in schema:
+            lo = max(lo, float(schema["exclusiveMinimum"]) + 0.01)
+        if "exclusiveMaximum" in schema:
+            hi = min(hi, float(schema["exclusiveMaximum"]) - 0.01)
+        if lo > hi:
+            hi = lo
+        return round(rng.uniform(float(lo), float(hi)), 2)
     if stype == "integer":
-        return rng.randint(0, 5000)
+        lo_i = int(schema.get("minimum", 0))
+        hi_i = int(schema.get("maximum", max(5000, lo_i)))
+        if "exclusiveMinimum" in schema:
+            lo_i = max(lo_i, int(schema["exclusiveMinimum"]) + 1)
+        if "exclusiveMaximum" in schema:
+            hi_i = min(hi_i, int(schema["exclusiveMaximum"]) - 1)
+        if lo_i > hi_i:
+            hi_i = lo_i
+        return rng.randint(lo_i, hi_i)
     if stype == "boolean":
         return rng.random() < 0.5
-    return _string_for(prop, rng)
+    val = _string_for(prop, rng)
+    min_len = schema.get("minLength")
+    max_len = schema.get("maxLength")
+    if isinstance(min_len, int) and len(val) < min_len:
+        val = val + ("x" * (min_len - len(val)))
+    if isinstance(max_len, int) and len(val) > max_len:
+        val = val[:max_len]
+    return val
 
 
 def _render_instance(value: Any, indent: int = 0) -> str:

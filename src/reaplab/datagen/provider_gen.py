@@ -137,7 +137,13 @@ def _coerce_entry(entry: Any, spec: DomainSpec, split: str) -> dict[str, Any] | 
         item["gold"] = canonical_json(gold)
         item["json_schema"] = spec.json_schema
     elif tt == TaskType.TOOL_CALL:
-        names = [t.get("function", {}).get("name") for t in (spec.tools or [])]
+        names = [
+            n
+            for t in (spec.tools or [])
+            if isinstance(t, dict)
+            and isinstance((n := (t.get("function") or {}).get("name")), str)
+            and n
+        ]
         expected = entry.get("expected_tool")
         if expected not in names:
             if len(names) == 1:
@@ -203,6 +209,8 @@ def generate_domain_via_provider(
     planned = math.ceil(n / batch_size)
     strikes = 0
     batch_idx = 0
+    any_response = False
+    last_provider_error: ProviderError | None = None
     while len(items) < n and batch_idx < planned + 2 and strikes < 2:
         want = min(batch_size, n - len(items))
         prompt = _batch_prompt(spec, pack, split, want, batch_idx)
@@ -215,9 +223,22 @@ def generate_domain_via_provider(
                     json_mode=True,
                     max_tokens=max(provider.cfg.max_tokens, 300 * want + 500),
                 )
+                any_response = True
                 got = _parse_batch(resp.text, spec, split)
                 break
-            except (ProviderError, ValueError) as e:
+            except ProviderError as e:
+                last_provider_error = e
+                if attempt == 1:
+                    log.warning(
+                        "datagen %s/%s batch %d failed (%s); retrying once",
+                        split, spec.name, batch_idx, e,
+                    )
+                else:
+                    log.warning(
+                        "datagen %s/%s batch %d failed twice; skipping this batch: %s",
+                        split, spec.name, batch_idx, e,
+                    )
+            except ValueError as e:
                 if attempt == 1:
                     log.warning(
                         "datagen %s/%s batch %d failed (%s); retrying once",
@@ -231,6 +252,10 @@ def generate_domain_via_provider(
         strikes = strikes + 1 if not got else 0
         items.extend(got[: n - len(items)])
         batch_idx += 1
+    if not items and not any_response and last_provider_error is not None:
+        # Every single provider call failed (bad key, missing CLI, dead server) — fail
+        # loudly rather than silently emitting empty datasets and marking datagen done.
+        raise last_provider_error
     if len(items) < n:
         log.warning(
             "datagen %s/%s: generated %d of %d planned items (provider under-delivered); "

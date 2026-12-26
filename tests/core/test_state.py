@@ -49,3 +49,17 @@ def test_manual_status(tmp_path):
         assert "remote script" in job["error"]
         db.mark_done("prune", "r0.5")
         assert db.is_done("prune", "r0.5")
+
+
+def test_clear_job_and_mark_running_clears_finished_at(tmp_path):
+    with StateDB(tmp_path / "s.db") as db:
+        db.mark_failed("sweep", "r0.5", "insufficient disk")
+        assert db.status("sweep", "r0.5") == "failed"
+        db.mark_running("sweep", "r0.5")
+        job = db.jobs("sweep")[0]
+        assert job["status"] == "running"
+        assert job["finished_at"] is None
+        assert job["error"] is None
+        db.clear_job("sweep", "r0.5")
+        assert db.status("sweep", "r0.5") is None
+        assert db.jobs("sweep") == []

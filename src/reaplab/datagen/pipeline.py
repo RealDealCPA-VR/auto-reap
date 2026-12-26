@@ -28,7 +28,7 @@ from typing import Any
 from reaplab.core.config import DomainPack, SweepSpec
 from reaplab.core.jsonl import read_jsonl, write_jsonl
 from reaplab.core.paths import Workspace
-from reaplab.core.providers import LLMProvider, get_provider
+from reaplab.core.providers import LLMProvider, ProviderError, get_provider
 from reaplab.core.records import CalibrationRecord, Difficulty, EvalRecord
 from reaplab.core.state import StateDB
 from reaplab.datagen.audit import write_audit_sample
@@ -130,7 +130,17 @@ def _generate_split(
         if procedural:
             items = generate_procedural_items(alloc.spec, pack, seed, split, n)
         else:
-            items = generate_domain_via_provider(alloc.spec, pack, provider, split, n)
+            if alloc.suite:
+                try:
+                    items = generate_domain_via_provider(alloc.spec, pack, provider, split, n)
+                except ProviderError as e:
+                    log.warning(
+                        "datagen: provider failed on %s suite (%s); falling back to built-in templates",
+                        alloc.spec.name, e,
+                    )
+                    items = []
+            else:
+                items = generate_domain_via_provider(alloc.spec, pack, provider, split, n)
             if alloc.suite and len(items) < n:
                 # The G5 gates depend on these suites: top up from the canned lists
                 # rather than shipping an undersized refusal suite.
@@ -200,6 +210,8 @@ def generate_datasets(
     workspace: Workspace,
     provider: LLMProvider | None = None,
     state: StateDB | None = None,
+    *,
+    resume: bool = True,
 ) -> tuple[Path, Path]:
     """Generate (or resume) the calibration and eval datasets for one sweep.
 
@@ -207,11 +219,9 @@ def generate_datasets(
     - outputs are keyed by ``spec.config_hash()`` and land in
       ``workspace.data_dir(config_hash)``; a second spec in the same workspace
       cannot overwrite them (contract C1).
-    - REUSE IS UNCONDITIONAL: if both JSONL files already exist for this hash they
-      are returned as-is, with or without a StateDB. The hash covers the pack
-      content, sizes, seed and generator, so regenerating could only replace the
-      audited dataset with an identical-by-construction (or, for a live provider,
-      *different*) one — neither is wanted mid-sweep.
+    - with ``resume=True`` (default): if both JSONL files already exist for this
+      hash they are returned as-is, with or without a StateDB. With ``resume=False``
+      (e.g. ``sweep --no-resume`` or ``generate --no-resume``) they are regenerated.
     - provider defaults to ``get_provider(spec.generator)``; when its cfg.kind is
       "mock" the datasets are synthesized procedurally (deterministic, offline)
       instead of round-tripping through provider text.
@@ -229,7 +239,7 @@ def generate_datasets(
     workspace.ensure(config_hash)
     cal_path, eval_path = dataset_paths(spec, workspace)
 
-    if cal_path.exists() and eval_path.exists():
+    if resume and cal_path.exists() and eval_path.exists():
         log.info("datagen: reusing existing datasets for config %s: %s, %s",
                  config_hash, cal_path, eval_path)
         if state is not None and not _stage_done(state):

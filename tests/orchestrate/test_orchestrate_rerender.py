@@ -144,3 +144,19 @@ def test_eval_record_cache_keys_on_content_not_just_path(tmp_path):
     )
     second = _load_eval_records(str(path))
     assert [r.id for r in second] == ["ev-1", "ev-2"], "stale cache served old records"
+
+
+def test_render_report_from_state_syncs_status_after_gate_edit(harness):
+    """Tuning gates and re-running `reap-lab report` must update StateDB metrics so
+    `reap-lab status` agrees with the new report."""
+    from reaplab.orchestrate import sweep_status
+
+    harness.run()
+    assert "gates=PASS" in sweep_status(harness.spec)
+
+    # Tighten gate so nothing passes -> same config_hash -> re-render
+    harness.spec.gates.min_quality_retention = 1.5
+    render_report_from_state(harness.spec)
+    status_text = sweep_status(harness.spec)
+    assert "gates=FAIL" in status_text
+    assert "gates=PASS" not in status_text

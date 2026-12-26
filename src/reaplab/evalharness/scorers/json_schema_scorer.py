@@ -65,12 +65,17 @@ class JsonSchemaScorer:
         if gold_obj is None:
             return 1.0, True, {"schema_valid": True, "no_gold": True}
 
+        if not isinstance(gold_obj, dict):
+            if obj == gold_obj:
+                return 1.0, True, {"schema_valid": True, "gold_match": True}
+            return 0.5, False, {"schema_valid": True, "gold_match": False}
+
         required = list(item.json_schema.get("required", []))
-        if not required and isinstance(gold_obj, dict):
+        if not required:
             required = list(gold_obj.keys())
         mismatched = [
             k for k in required
-            if not isinstance(obj, dict) or not isinstance(gold_obj, dict) or obj.get(k) != gold_obj.get(k)
+            if not isinstance(obj, dict) or obj.get(k) != gold_obj.get(k)
         ]
         if not mismatched:
             return 1.0, True, {"schema_valid": True, "gold_match": True}

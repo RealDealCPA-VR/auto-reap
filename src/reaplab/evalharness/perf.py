@@ -8,10 +8,19 @@ request latency (an underestimate, flagged in the docstring so reports can say s
 
 from __future__ import annotations
 
+import math
+
 from reaplab.core.records import PerfMetrics
 from reaplab.evalharness.runners import ModelRunner, RunnerError
 
 _GEN_TOKENS = 128  # short, fixed-length generation keeps perf sampling cheap and comparable
+
+
+def _pos_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) and f > 0 else None
 
 
 def capture_perf(runner: ModelRunner, context: int, sample_prompts: list[str]) -> PerfMetrics:
@@ -33,17 +42,17 @@ def capture_perf(runner: ModelRunner, context: int, sample_prompts: list[str]) -
         except RunnerError:
             continue
         t = resp.timings or {}
-        pp, dp = t.get("prompt_per_second"), t.get("predicted_per_second")
-        if isinstance(pp, (int, float)) and pp > 0:
-            prefill.append(float(pp))
-        if isinstance(dp, (int, float)) and dp > 0:
-            decode.append(float(dp))
+        pp, dp = _pos_float(t.get("prompt_per_second")), _pos_float(t.get("predicted_per_second"))
+        if pp is not None:
+            prefill.append(pp)
+        if dp is not None:
+            decode.append(dp)
         elif resp.completion_tokens and resp.latency_ms and resp.latency_ms > 0:
             # coarse fallback: whole-request latency spans prefill+decode, so this
             # underestimates true decode speed — better than nothing on servers
             # that ignore timings_per_token.
             decode.append(resp.completion_tokens / (resp.latency_ms / 1000.0))
-            if resp.prompt_tokens and not (isinstance(pp, (int, float)) and pp > 0):
+            if resp.prompt_tokens and pp is None:
                 prefill.append(resp.prompt_tokens / (resp.latency_ms / 1000.0))
 
     def mean(xs: list[float]) -> float | None:

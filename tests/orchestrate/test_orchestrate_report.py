@@ -216,3 +216,12 @@ def test_write_report_path_and_content(ws, md):
     path = write_report(ws, "cafe0123beef", md)
     assert path == ws.reports / "sweep-cafe0123beef.md"
     assert path.read_text(encoding="utf-8") == md
+
+
+def test_gate_breakdown_table_shows_every_gate(md):
+    assert "## Gate breakdown" in md
+    gate_part = md.split("## Gate breakdown")[1].split("##")[0]
+    assert "`quality_retention`" in gate_part
+    assert "`should_refuse`" in gate_part
+    assert "r0.75-q4_k_m" in gate_part
+    assert "r0.5-q4_k_m" in gate_part

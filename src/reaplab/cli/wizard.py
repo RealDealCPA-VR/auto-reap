@@ -45,7 +45,14 @@ def _detect_vram_gb() -> float | None:
             capture_output=True, text=True, encoding="utf-8", timeout=5,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            return round(float(proc.stdout.strip().splitlines()[0]) / 1024, 1)
+            vals: list[float] = []
+            for line in proc.stdout.strip().splitlines():
+                try:
+                    vals.append(float(line.strip()))
+                except ValueError:
+                    continue
+            if vals:
+                return round(max(vals) / 1024, 1)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return None
@@ -108,14 +115,31 @@ def _draft_pack_via_provider(
                 max_tokens=3000,
             )
             data = extract_json(resp.text)
-            if not isinstance(data, dict) or "domains" not in data:
+            if not isinstance(data, dict) or not isinstance(data.get("domains"), list):
                 raise ValueError("provider returned JSON without a 'domains' list")
             data.setdefault("name", name)
+            reserved = {"benign_sensitive", "should_refuse"}
+            cleaned_domains: list[dict] = []
             for dom in data["domains"]:
-                # tool_call without tools cannot be scored - downgrade rather than fail
+                if not isinstance(dom, dict):
+                    continue
+                # tool_call without tools / json_schema without schema cannot be scored —
+                # downgrade rather than ship an ungeneratable pack
                 if dom.get("task_type") == "tool_call" and not dom.get("tools"):
                     dom["task_type"] = "open_ended"
-            return DomainPack.model_validate(data)
+                if dom.get("task_type") == "json_schema" and not dom.get("json_schema"):
+                    dom["task_type"] = "open_ended"
+                if dom.get("task_type") in ("refusal_benign", "should_refuse"):
+                    dom["task_type"] = "open_ended"
+                if dom.get("name") in reserved:
+                    dom["name"] = f"{dom['name']}_custom"
+                cleaned_domains.append(dom)
+            data["domains"] = cleaned_domains
+            pack = DomainPack.model_validate(data)
+            from reaplab.datagen.planning import _validate_pack_for_generation  # noqa: PLC0415
+
+            _validate_pack_for_generation(pack)
+            return pack
         except (ProviderError, ValueError, Exception) as e:  # noqa: BLE001 - fall back to template
             last_error = str(e)[:300]
             console.print(f"[yellow]pack draft attempt {attempt} failed:[/yellow] {last_error}")

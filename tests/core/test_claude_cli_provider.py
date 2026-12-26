@@ -96,3 +96,28 @@ def test_timeout_is_reported(provider, monkeypatch):
     monkeypatch.setattr(subprocess, "run", boom)
     with pytest.raises(ProviderError, match="timed out"):
         provider.complete("hi")
+
+
+def test_is_error_envelope_raises_even_on_zero_exit(provider, monkeypatch):
+    payload = json.dumps({"is_error": True, "result": "credit balance too low"})
+    _capture(monkeypatch, FakeProc(stdout=payload, returncode=0))
+    with pytest.raises(ProviderError, match="credit balance too low"):
+        provider.complete("hi")
+
+
+def test_json_array_stdout_does_not_crash(provider, monkeypatch):
+    raw_array = '[{"prompt": "one"}, {"prompt": "two"}]'
+    _capture(monkeypatch, FakeProc(stdout=raw_array))
+    assert provider.complete("hi", json_mode=True).text == raw_array
+
+
+def test_null_result_and_oserror_handled(provider, monkeypatch):
+    _capture(monkeypatch, FakeProc(stdout=json.dumps({"result": None})))
+    assert provider.complete("hi").text == ""
+
+    def boom(cmd, **kwargs):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(ProviderError, match="permission denied"):
+        provider.complete("hi")

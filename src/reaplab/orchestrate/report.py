@@ -232,6 +232,30 @@ def render_report(
             )
     lines += anomalies if anomalies else ["None detected."]
 
+    # Gate breakdown (every gate for every candidate, incl. should_refuse / tool_call_validity)
+    gated_candidates = [r for r in candidates if r.gates]
+    if gated_candidates:
+        gate_names = [g.name for g in gated_candidates[0].gates]
+        for r in gated_candidates[1:]:
+            for g in r.gates:
+                if g.name not in gate_names:
+                    gate_names.append(g.name)
+        lines += ["", "## Gate breakdown", ""]
+        lines.append("| Artifact | " + " | ".join(f"`{g}`" for g in gate_names) + " |")
+        lines.append("|---|" + "---|" * len(gate_names))
+        for row in gated_candidates:
+            by_name = {g.name: g for g in row.gates}
+            cells: list[str] = []
+            for gname in gate_names:
+                g = by_name.get(gname)
+                if g is None:
+                    cells.append("n/a")
+                else:
+                    status = "PASS" if g.passed else ("advisory" if not g.blocking else "FAIL")
+                    val = "n/a" if g.value is None else f"{g.value:.3f}"
+                    cells.append(f"{status} ({val})")
+            lines.append(f"| `{row.artifact_id}` | " + " | ".join(cells) + " |")
+
     # Failed configs -------------------------------------------------------------
     lines += ["", "## Failed configs", ""]
     failed_jobs = failed_jobs or []

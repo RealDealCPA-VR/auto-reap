@@ -157,7 +157,7 @@ Two things to know before you start it:
 - **The prune step itself runs on a remote 80 GB GPU** (a 30B MoE is ~61 GB in bf16 — it does
   not fit a 48 GB card, let alone 24). With the default `remote` profile and no
   `prune.remote.ssh_host`, the sweep does not fail — it writes a self-contained, budget-capped
-  provisioning script plus numbered instructions into `workspace/prune/`, marks that prune
+  provisioning script plus numbered instructions into `workspace/runs/<config_hash>/prune/`, marks that prune
   stage **manual**, keeps going with the rest of the grid, and tells you (exit code 2 if
   nothing else could run). You rent a box, run the script, drop the tarball where it says, and
   re-run `sweep` — it picks up from there. Set `prune.remote.ssh_host` and reap-lab drives the
@@ -238,12 +238,9 @@ summarizes rather than tabulating every gate, so read across it:
   exact domain and the points dropped.
 - **Notes** — rows whose numbers are qualified (e.g. no baseline at that quant, so the
   baseline-relative gates could not be measured at all).
-- **The two the report does not print as numbers** are tool-call validity and the should-refuse
-  control set. If a row says FAIL and nothing above explains it, one of those two is the
-  culprit — the per-item evidence is in `workspace/runs/<config_hash>/results.jsonl` (filter by
-  `artifact_id`, then look at the `tool_call` scorer rows and the `should_refuse` domain). The
-  only rendered gate-by-gate table (value, limit, blocking, result) is the **decision page**,
-  which is written when you promote.
+- **Per-gate breakdown (including tool-call validity and should-refuse)** — the **Gate breakdown**
+  table lists every gate's status and measured value per candidate, so you can see immediately
+  which gate failed; per-item evidence lives in `workspace/runs/<config_hash>/results.jsonl`.
 
 **Which knob to turn.**
 

@@ -312,3 +312,153 @@ def test_invalid_spec_fails_cleanly(tmp_path):
     result = runner.invoke(app, ["sweep", str(bad)])
     assert result.exit_code == 1
     assert "Invalid sweep spec" in plain(result)
+
+
+def test_eval_standalone_gguf_resumes_by_artifact_hash(tmp_path):
+    from reaplab.core.jsonl import read_jsonl
+    from reaplab.core.paths import Workspace
+    from reaplab.core.records import ItemResult
+
+    spec_path = _mini_spec(tmp_path)
+    gguf = tmp_path / "candidate-Q4_K_M.gguf"
+    gguf.write_bytes(b"GGUF" + b"\x01" * 64)
+
+    r1 = runner.invoke(app, ["eval", spec_path, "--gguf", str(gguf)])
+    assert r1.exit_code == 0, r1.output
+    spec = _load(spec_path)
+    results_path = Workspace(spec.workspace).results_jsonl(spec.config_hash())
+    rows1 = read_jsonl(results_path, ItemResult)
+    assert rows1 and all(r.artifact_hash is not None for r in rows1)
+
+    # Second invocation resumes without duplicating rows
+    r2 = runner.invoke(app, ["eval", spec_path, "--gguf", str(gguf)])
+    assert r2.exit_code == 0, r2.output
+    rows2 = read_jsonl(results_path, ItemResult)
+    assert len(rows2) == len(rows1)
+
+
+def test_cli_error_messages_with_brackets_do_not_crash_rich(tmp_path):
+    """Error messages containing brackets like `[Q5_K_M]` or `[/foo]` must not be
+    interpreted as Rich markup."""
+    gguf = tmp_path / "Qwen3-Q5_K_M.gguf"
+    gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+    spec_path = _mini_spec(
+        tmp_path,
+        quants=["Q4_K_M", "Q5_K_M"],
+        baseline_gguf=str(gguf),
+    )
+    result = runner.invoke(app, ["convert", spec_path])
+    assert result.exit_code == 1
+    assert "quants: [Q5_K_M]" in plain(result)
+
+
+def test_doctor_checks_runtime_and_provider_failures(tmp_path, monkeypatch):
+    import httpx
+    import respx
+
+    from reaplab.cli import doctor as doctor_mod
+    from reaplab.core.config import ProviderCfg
+
+    with respx.mock:
+        respx.get("http://localhost:1234/v1/models").mock(return_value=httpx.Response(401))
+        _, level, msg = doctor_mod._check_provider(
+            "gen", ProviderCfg(kind="openai-compat", base_url="http://localhost:1234/v1")
+        )
+        assert level == "FAIL" and "401" in msg
+
+    monkeypatch.delenv("MISSING_KEY_XYZ", raising=False)
+    _, level, msg = doctor_mod._check_provider(
+        "gen",
+        ProviderCfg(
+            kind="openai-compat", base_url="http://localhost:1234/v1", api_key_env="MISSING_KEY_XYZ"
+        ),
+    )
+    assert level == "FAIL" and "MISSING_KEY_XYZ" in msg
+
+    # llama-server missing when spec requires llama-server -> FAIL (not WARN)
+    from reaplab.prune import gguf as gguf_mod
+
+    monkeypatch.delenv("LLAMA_SERVER", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_DIR", raising=False)
+    monkeypatch.setattr(gguf_mod.shutil, "which", lambda name: None)
+    monkeypatch.setattr(gguf_mod, "_common_dirs", lambda: [])
+    spec_path = _mini_spec(tmp_path, runtime={"kind": "llama-server"})
+    _, level, _ = doctor_mod._check_llama_server(_load(spec_path))
+    assert level == "FAIL"
+
+
+def test_wizard_downgrades_json_schema_without_schema_and_renames_reserved():
+    from rich.console import Console
+
+    from reaplab.cli.wizard import _draft_pack_via_provider
+    from reaplab.core.config import ProviderCfg
+
+    draft = {
+        "name": "drafted",
+        "description": "test",
+        "domains": [
+            {"name": "extract", "description": "no schema", "task_type": "json_schema", "weight": 1.0},
+            {"name": "should_refuse", "description": "reserved", "task_type": "should_refuse", "weight": 1.0},
+        ],
+    }
+    cfg = ProviderCfg(kind="mock", extra={"responses": {"Workload description": json.dumps(draft)}})
+    pack = _draft_pack_via_provider(Console(quiet=True), cfg, "drafted", "test")
+    assert pack is not None
+    assert pack.domains[0].task_type.value == "open_ended"
+    assert pack.domains[1].name == "should_refuse_custom"
+    assert pack.domains[1].task_type.value == "open_ended"
+
+
+def test_doctor_flags_local_offload_on_windows_bad_quant_and_bad_embedding(tmp_path, monkeypatch):
+    from reaplab.prune import profiles
+
+    # Bad quant typo in sweep spec -> doctor reports FAIL
+    q_dir = tmp_path / "q"
+    q_dir.mkdir()
+    bad_quant = _mini_spec(q_dir, quants=["q4km"])
+    res_q = runner.invoke(app, ["doctor", bad_quant, "--strict"])
+    assert res_q.exit_code == 1
+    assert "Q4_K_M" in plain(res_q)
+
+    # embedding dedup with claude-cli -> FAIL
+    e_dir = tmp_path / "e"
+    e_dir.mkdir()
+    bad_emb = _mini_spec(
+        e_dir,
+        data={
+            "calibration_size": 20,
+            "eval_size": 20,
+            "dedup_backend": "embedding",
+            "embedding_provider": {"kind": "claude-cli"},
+        },
+    )
+    res_e = runner.invoke(app, ["doctor", bad_emb, "--strict"])
+    assert res_e.exit_code == 1
+    assert "embedding provider" in plain(res_e)
+
+    # local-offload on Windows -> FAIL
+    monkeypatch.setattr(profiles, "is_windows", lambda: True)
+    monkeypatch.delenv(profiles.ALLOW_LOCAL_OFFLOAD_ENV, raising=False)
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    win_local = _mini_spec(w_dir, prune={"execution_profile": "local-offload"})
+    res_w = runner.invoke(app, ["doctor", win_local, "--strict"])
+    assert res_w.exit_code == 1
+    assert "local-offload cannot run on Windows" in plain(res_w)
+
+    # Missing baseline_gguf or quant mismatch -> FAIL in doctor
+    b_dir = tmp_path / "b"
+    b_dir.mkdir()
+    missing_base = _mini_spec(b_dir, baseline_gguf=str(b_dir / "ghost.gguf"))
+    res_b = runner.invoke(app, ["doctor", missing_base, "--strict"])
+    assert res_b.exit_code == 1
+    assert "baseline_gguf" in plain(res_b)
+
+    bm_dir = tmp_path / "bm"
+    bm_dir.mkdir()
+    q5 = bm_dir / "model-Q5_K_M.gguf"
+    q5.write_bytes(b"GGUF" + b"\x00" * 16)
+    mismatch_base = _mini_spec(bm_dir, quants=["Q4_K_M", "Q5_K_M"], baseline_gguf=str(q5))
+    res_bm = runner.invoke(app, ["doctor", mismatch_base, "--strict"])
+    assert res_bm.exit_code == 1
+    assert "Q5_K_M" in plain(res_bm) and "Q4_K_M" in plain(res_bm)

@@ -60,3 +60,15 @@ def test_long_prompts_are_truncated_for_review(tmp_path):
     text = path.read_text(encoding="utf-8")
     assert "truncated for review" in text
     assert len(text) < 5000
+
+
+def test_triple_backticks_in_prompt_use_wider_fence(tmp_path):
+    rec = EvalRecord(
+        id="ev-000001",
+        domain="code_review",
+        prompt="Review this snippet:\n```python\nprint(1)\n```",
+        task_type=TaskType.OPEN_ENDED,
+    )
+    path = write_audit_sample([rec], tmp_path / "audit.md", seed=42)
+    text = path.read_text(encoding="utf-8")
+    assert "````\nReview this snippet:" in text

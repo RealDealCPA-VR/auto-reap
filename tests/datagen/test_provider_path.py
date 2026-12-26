@@ -186,3 +186,50 @@ def test_json_schema_coercion_validates_gold(mini_pack):
     assert len(items) == 1
     assert items[0]["gold"] == canonical_json(good)
     assert items[0]["json_schema"] == spec.json_schema
+
+
+def test_total_provider_error_fails_loudly_instead_of_empty_dataset(make_spec, tmp_path):
+    """A broken key / dead server must raise ProviderError and mark datagen failed,
+    never silently emit a 0-line dataset and mark the stage done."""
+    import pytest
+
+    from reaplab.core.providers import LLMProvider, ProviderError
+    from reaplab.core.state import StateDB
+
+    class _DeadProvider(LLMProvider):
+        name = "dead"
+
+        def complete(self, prompt, **kwargs):
+            raise ProviderError("401 Unauthorized: invalid API key")
+
+    spec = make_spec(PROVIDER_PACK, calibration_size=4, eval_size=4)
+    ws = Workspace(tmp_path / "ws").ensure()
+    with StateDB(tmp_path / "state.db") as state:
+        with pytest.raises(ProviderError, match="401 Unauthorized"):
+            generate_datasets(spec, ws, provider=_DeadProvider(ProviderCfg(kind="anthropic-api")), state=state)
+        assert state.status("datagen", "datasets") == "failed"
+    assert not (ws.data_dir(spec.config_hash()) / "calibration_v1.jsonl").exists()
+
+
+def test_generate_datasets_resume_false_regenerates(make_spec, tmp_path):
+    spec = make_spec(PROVIDER_PACK, calibration_size=2, eval_size=2)
+    p1 = _provider(
+        {
+            "BATCH-TAG: calibration/txn_classify/0": json.dumps(CAL_ITEMS[:2]),
+            "BATCH-TAG: eval/txn_classify/0": json.dumps(EVAL_ITEMS[:2]),
+        }
+    )
+    p2 = _provider(
+        {
+            "BATCH-TAG: calibration/txn_classify/0": json.dumps(CAL_ITEMS[2:4]),
+            "BATCH-TAG: eval/txn_classify/0": json.dumps(EVAL_ITEMS[2:4]),
+        }
+    )
+    ws = Workspace(tmp_path / "ws").ensure()
+    cal1, ev1 = generate_datasets(spec, ws, provider=p1)
+    assert read_jsonl(ev1, EvalRecord)[0].prompt == EVAL_ITEMS[0]["prompt"]
+
+    # resume=False must overwrite rather than silently reuse
+    cal2, ev2 = generate_datasets(spec, ws, provider=p2, resume=False)
+    assert (cal2, ev2) == (cal1, ev1)
+    assert read_jsonl(ev2, EvalRecord)[0].prompt == EVAL_ITEMS[2]["prompt"]

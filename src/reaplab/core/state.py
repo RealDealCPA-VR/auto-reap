@@ -46,7 +46,8 @@ class StateDB:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.path)
+        self._conn = sqlite3.connect(self.path, timeout=30.0)
+        self._conn.execute("PRAGMA busy_timeout = 30000")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
 
@@ -62,10 +63,11 @@ class StateDB:
     # -- job lifecycle -------------------------------------------------------
 
     def mark_running(self, stage: str, key: str) -> None:
+        now = _now()
         self._conn.execute(
             "INSERT INTO jobs (stage, key, status, started_at) VALUES (?, ?, 'running', ?) "
-            "ON CONFLICT(stage, key) DO UPDATE SET status='running', started_at=?, error=NULL",
-            (stage, key, _now(), _now()),
+            "ON CONFLICT(stage, key) DO UPDATE SET status='running', started_at=?, finished_at=NULL, error=NULL",
+            (stage, key, now, now),
         )
         self._conn.commit()
 
@@ -96,6 +98,11 @@ class StateDB:
             "ON CONFLICT(stage, key) DO UPDATE SET status='failed', finished_at=?, error=?",
             (stage, key, _now(), _now(), error[:4000], _now(), error[:4000]),
         )
+        self._conn.commit()
+
+    def clear_job(self, stage: str, key: str) -> None:
+        """Remove a job row (e.g. a superseded coarse 'sweep' failure once the stage succeeds)."""
+        self._conn.execute("DELETE FROM jobs WHERE stage=? AND key=?", (stage, key))
         self._conn.commit()
 
     def status(self, stage: str, key: str) -> str | None:

@@ -51,45 +51,53 @@ JSON_ONLY_INSTRUCTION = (
 
 
 def extract_json(text: str) -> Any:
-    """Tolerant JSON extraction: strips markdown fences and leading/trailing prose."""
+    """Tolerant JSON extraction: strips markdown fences and leading/trailing prose.
+
+    Tries fenced code blocks first (json-tagged blocks before untagged ones), then
+    scans the full text for the first parseable JSON object or array using
+    ``json.JSONDecoder.raw_decode`` so bracketed prose like ``[note]`` or
+    ``{placeholder}`` before the real payload is skipped instead of aborting.
+    """
     import json
     import re
 
     s = text.strip()
-    fence = re.search(r"```(?:json)?\s*(.*?)```", s, re.DOTALL)
-    if fence:
-        s = fence.group(1).strip()
+    if not s:
+        raise ValueError(f"no JSON found in provider response: {text[:200]!r}")
+
+    # 1. Try fenced blocks (json-tagged first, then untagged), without losing the
+    #    original text if a non-JSON code block appears earlier in the response.
+    fences = list(re.finditer(r"```(json)?\s*(.*?)```", s, re.DOTALL | re.IGNORECASE))
+    ordered_fences = sorted(fences, key=lambda m: (0 if m.group(1) else 1, m.start()))
+    for m in ordered_fences:
+        inner = m.group(2).strip()
+        if not inner:
+            continue
+        try:
+            return json.loads(inner)
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Try parsing the whole text directly.
     try:
         return json.loads(s)
     except json.JSONDecodeError:
         pass
-    # fall back to the FIRST balanced JSON value in the text — try the opener that
-    # appears earliest so "...prose... [{...}]" yields the array, not the inner object
-    candidates = [(s.find(o), o, c) for o, c in (("{", "}"), ("[", "]")) if s.find(o) != -1]
-    for _, opener, closer in sorted(candidates):
-        start = s.find(opener)
-        if start == -1:
-            continue
-        depth = 0
-        in_str = False
-        esc = False
-        for i in range(start, len(s)):
-            c = s[i]
-            if esc:
-                esc = False
-                continue
-            if c == "\\":
-                esc = True
-                continue
-            if c == '"':
-                in_str = not in_str
-                continue
-            if in_str:
-                continue
-            if c == opener:
-                depth += 1
-            elif c == closer:
-                depth -= 1
-                if depth == 0:
-                    return json.loads(s[start : i + 1])
+
+    # 3. Scan every '{' or '[' in document order with raw_decode so bracketed prose
+    #    before the JSON value is skipped and outer arrays win over inner objects.
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(s):
+        next_obj = s.find("{", idx)
+        next_arr = s.find("[", idx)
+        positions = [p for p in (next_obj, next_arr) if p != -1]
+        if not positions:
+            break
+        start = min(positions)
+        try:
+            value, _ = decoder.raw_decode(s, start)
+            return value
+        except json.JSONDecodeError:
+            idx = start + 1
     raise ValueError(f"no JSON found in provider response: {text[:200]!r}")

@@ -102,3 +102,51 @@ def test_extract_json_prefers_earliest_value():
     # prose containing '{' inside the array must not shadow the enclosing array
     text = 'Here are your items:\n[{"id": 1}, {"id": 2}]\nAnything else?'
     assert extract_json(text) == [{"id": 1}, {"id": 2}]
+
+
+def test_extract_json_skips_bracketed_prose_and_non_json_fences():
+    assert extract_json('Note [see section 2]: {"winner": "A"}') == {"winner": "A"}
+    assert extract_json('Regarding {draft}: [1, 2, 3]') == [1, 2, 3]
+    fenced = 'Example:\n```python\nx = 1\n```\nResult:\n```json\n{"ok": true}\n```'
+    assert extract_json(fenced) == {"ok": True}
+
+
+@respx.mock
+def test_openai_compat_malformed_body_and_embed_edge_cases():
+    p = get_provider(ProviderCfg(kind="openai-compat", base_url="http://localhost:9999/v1"))
+    assert p.embed([]) == []
+
+    respx.post("http://localhost:9999/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text="<html>gateway error</html>")
+    )
+    with pytest.raises(ProviderError, match="non-JSON"):
+        p.complete("hi")
+
+    respx.post("http://localhost:9999/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"choices": [{"message": None}]})
+    )
+    with pytest.raises(ProviderError, match="unexpected response shape"):
+        p.complete("hi")
+
+    respx.post("http://localhost:9999/v1/embeddings").mock(
+        return_value=httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1]}]})
+    )
+    with pytest.raises(ProviderError, match="count mismatch"):
+        p.embed(["a", "b"])
+
+
+@respx.mock
+def test_anthropic_non_json_body_wrapped_as_provider_error(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, text="not json")
+    )
+    p = get_provider(ProviderCfg(kind="anthropic-api"))
+    with pytest.raises(ProviderError, match="non-JSON"):
+        p.complete("hi")
+
+
+def test_mock_provider_ignores_non_judge_prompts_mentioning_response_a_b():
+    p = get_provider(ProviderCfg(kind="mock"))
+    r = p.complete("Compare Response A: hello and Response B: world in an essay.")
+    assert '"winner"' not in r.text

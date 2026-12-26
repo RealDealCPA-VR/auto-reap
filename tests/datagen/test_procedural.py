@@ -145,3 +145,30 @@ def test_with_long_document_wraps_and_strips():
     assert len(stripped) < 400, "comparable text must drop the embedded document"
     # deterministic under the same rng seed
     assert wrapped == with_long_document(core, random.Random("t"), topic="reviews")
+
+
+def test_instance_from_schema_respects_const_null_and_bounds():
+    import random
+
+    from reaplab.datagen.procedural import _instance_from_schema
+
+    schema = {
+        "type": "object",
+        "required": ["version", "nothing", "count", "ratio", "code", "tags"],
+        "properties": {
+            "version": {"const": "v2"},
+            "nothing": {"type": "null"},
+            "count": {"type": "integer", "minimum": 10, "maximum": 20},
+            "ratio": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+            "code": {"type": "string", "minLength": 20, "maxLength": 25},
+            "tags": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3},
+        },
+    }
+    inst = _instance_from_schema(schema, random.Random("bounds"))
+    jsonschema.validate(inst, schema)
+    assert inst["version"] == "v2"
+    assert inst["nothing"] is None
+    assert 10 <= inst["count"] <= 20
+    assert 0.0 < inst["ratio"] <= 1.0
+    assert 20 <= len(inst["code"]) <= 25
+    assert len(inst["tags"]) == 3

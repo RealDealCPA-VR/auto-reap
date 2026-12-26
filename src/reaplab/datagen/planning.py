@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 
+import jsonschema
 from pydantic import BaseModel
 
 from reaplab.core.config import DataCfg, DomainPack, DomainSpec
@@ -102,17 +103,43 @@ def _validate_pack_for_generation(pack: DomainPack) -> None:
     """Fail fast on pack-authoring mistakes with instructive messages."""
     problems: list[str] = []
     for d in pack.domains:
-        if d.task_type == TaskType.TOOL_CALL and not d.tools:
-            problems.append(
-                f"domain {d.name!r} has task_type=tool_call but no `tools:`. Add an "
-                "OpenAI-format tool list to that domain in your pack YAML "
-                "(see configs/domain-packs/cpa-firm.yaml for the shape)."
-            )
-        if d.task_type == TaskType.JSON_SCHEMA and not d.json_schema:
-            problems.append(
-                f"domain {d.name!r} has task_type=json_schema but no `json_schema:`. Add "
-                "the JSON schema the extraction must satisfy to that domain in your pack YAML."
-            )
+        if d.task_type == TaskType.TOOL_CALL:
+            if not d.tools:
+                problems.append(
+                    f"domain {d.name!r} has task_type=tool_call but no `tools:`. Add an "
+                    "OpenAI-format tool list to that domain in your pack YAML "
+                    "(see configs/domain-packs/cpa-firm.yaml for the shape)."
+                )
+            else:
+                for idx, tool in enumerate(d.tools):
+                    fn = tool.get("function") if isinstance(tool, dict) else None
+                    tname = (fn if isinstance(fn, dict) else tool).get("name") if isinstance(tool, dict) else None
+                    if not isinstance(tname, str) or not tname.strip():
+                        problems.append(
+                            f"domain {d.name!r} tool[{idx}] is missing a valid function name."
+                        )
+                    params = (fn if isinstance(fn, dict) else tool).get("parameters") if isinstance(tool, dict) else None
+                    if isinstance(params, dict):
+                        try:
+                            jsonschema.validators.validator_for(params).check_schema(params)
+                        except jsonschema.SchemaError as e:
+                            problems.append(
+                                f"domain {d.name!r} tool {tname!r} has an invalid parameter schema: "
+                                f"{str(e).splitlines()[0]}"
+                            )
+        if d.task_type == TaskType.JSON_SCHEMA:
+            if not d.json_schema:
+                problems.append(
+                    f"domain {d.name!r} has task_type=json_schema but no `json_schema:`. Add "
+                    "the JSON schema the extraction must satisfy to that domain in your pack YAML."
+                )
+            else:
+                try:
+                    jsonschema.validators.validator_for(d.json_schema).check_schema(d.json_schema)
+                except jsonschema.SchemaError as e:
+                    problems.append(
+                        f"domain {d.name!r} has an invalid `json_schema`: {str(e).splitlines()[0]}"
+                    )
         if d.name in (BENIGN_SENSITIVE_DOMAIN, SHOULD_REFUSE_DOMAIN):
             problems.append(
                 f"domain name {d.name!r} is reserved for the auto-generated refusal "

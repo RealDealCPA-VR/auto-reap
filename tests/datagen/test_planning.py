@@ -101,3 +101,11 @@ def test_reserved_suite_names_rejected(mini_pack_dict, make_pack_file):
     pack = DomainPack.from_yaml(make_pack_file(bad))
     with pytest.raises(ValueError, match="reserved"):
         plan_counts(pack, DataCfg())
+
+
+def test_invalid_json_schema_rejected_at_planning(mini_pack_dict, make_pack_file):
+    bad = copy.deepcopy(mini_pack_dict)
+    bad["domains"][1]["json_schema"] = {"type": "not-a-valid-json-schema-type"}
+    pack = DomainPack.from_yaml(make_pack_file(bad))
+    with pytest.raises(ValueError, match="invalid `json_schema`"):
+        plan_counts(pack, DataCfg())

@@ -327,3 +327,80 @@ class TestReadExpertStats:
         d.mkdir()
         (d / "config.json").write_text("{not json", encoding="utf-8")
         assert read_expert_stats(d) is None
+
+
+class TestWallClockAndBf16AndNoResume:
+    def test_multi_quant_grid_does_not_double_count_prune_wall_clock(
+        self, tmp_path, ws, state, calibration_jsonl, monkeypatch
+    ):
+        """A 2-hour prune with 2 quants must sum to ~2 hours across manifests, not ~4 hours."""
+        from reaplab.orchestrate.sweep import _build_seconds
+        from reaplab.prune import runner as runner_mod
+
+        ticks = iter([100.0, 7300.0, 7300.0, 7900.0, 7900.0, 8000.0, 8000.0, 8100.0])
+        # prune: 7200s, bf16: 600s, quant1: 100s, quant2: 100s -> total 8000s
+        monkeypatch.setattr(runner_mod.time, "monotonic", lambda: next(ticks))
+        spec = make_spec(tmp_path, profile="mock", quants=["Q4_K_M", "Q5_K_M"])
+        manifests = build_artifacts(spec, 0.5, calibration_jsonl, ws, state)
+        assert manifests[0].wall_clock_s == pytest.approx(7900.0)
+        assert manifests[1].wall_clock_s == pytest.approx(100.0)
+        assert _build_seconds(manifests) == pytest.approx(8000.0)
+
+    def test_bf16_quant_does_not_invoke_self_clobbering_quantize(
+        self, tmp_path, ws, state, calibration_jsonl, monkeypatch
+    ):
+        from reaplab.prune import gguf as gguf_mod
+
+        spec = make_spec(tmp_path, profile="remote", quants=["BF16"])
+
+        class StubProfile(profiles.ExecutionProfile):
+            name = "stub"
+
+            def run_prune(self, spec, retention, dataset_dir, out_dir):
+                out_dir = Path(out_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "config.json").write_text(json.dumps({"num_experts": 64}), encoding="utf-8")
+                (out_dir / "model.safetensors").write_bytes(b"\x00" * 32)
+                return out_dir
+
+        monkeypatch.setattr(profiles, "get_profile", lambda *a, **k: StubProfile())
+        monkeypatch.setattr(
+            gguf_mod.LlamaCppTools,
+            "discover",
+            classmethod(
+                lambda cls, **k: gguf_mod.LlamaCppTools(
+                    convert_script=tmp_path / "convert_hf_to_gguf.py",
+                    quantize_bin=tmp_path / "llama-quantize.exe",
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            gguf_mod,
+            "convert_to_gguf",
+            lambda hf, out, tools, outtype="bf16": gguf_mod.write_fake_gguf(out, "bf16"),
+        )
+        monkeypatch.setattr(
+            gguf_mod,
+            "quantize",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not quantize bf16 in place")),
+        )
+        (manifest,) = build_artifacts(spec, 0.5, calibration_jsonl, ws, state)
+        assert manifest.artifact_id == "r0.5-bf16"
+        assert Path(manifest.path).exists()
+
+    def test_resume_false_reruns_prune_and_convert(
+        self, tmp_path, ws, state, calibration_jsonl, monkeypatch
+    ):
+        spec = make_spec(tmp_path, profile="mock", quants=["Q4_K_M"])
+        build_artifacts(spec, 0.5, calibration_jsonl, ws, state)
+
+        calls = {"prune": 0}
+        orig = profiles.MockProfile.run_prune
+
+        def counting(self, *a, **k):
+            calls["prune"] += 1
+            return orig(self, *a, **k)
+
+        monkeypatch.setattr(profiles.MockProfile, "run_prune", counting)
+        build_artifacts(spec, 0.5, calibration_jsonl, ws, state, resume=False)
+        assert calls["prune"] == 1

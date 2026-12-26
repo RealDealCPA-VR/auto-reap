@@ -6,7 +6,7 @@ green/red is only DeltaE 12.4 under deuteranopia).
 """
 from pathlib import Path
 
-OUT = Path(r"C:\Users\VR\projects\auto-reap\docs\assets")
+OUT = Path(__file__).resolve().parent
 OUT.mkdir(parents=True, exist_ok=True)
 
 FONT = "system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif"

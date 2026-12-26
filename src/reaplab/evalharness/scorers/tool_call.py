@@ -51,65 +51,113 @@ def synth_args(schema: dict[str, Any]) -> Any:
     """Deterministically synthesize a value satisfying a (simple) JSON schema.
 
     Covers the subset domain packs realistically use: object/properties/required,
-    string (+enum), number, integer, boolean, array. Used by MockRunner to emit
-    schema-valid tool calls without a real model.
+    string (+enum/const/length), number/integer (+bounds), boolean, array, null.
+    Used by MockRunner to emit schema-valid tool calls without a real model.
     """
+    if "const" in schema:
+        return schema["const"]
     if "enum" in schema and schema["enum"]:
         return schema["enum"][0]
     t = schema.get("type")
     if isinstance(t, list):
-        t = t[0] if t else None
+        non_null = [x for x in t if x != "null"]
+        t = non_null[0] if non_null else (t[0] if t else None)
     if t == "object" or (t is None and "properties" in schema):
         props: dict[str, Any] = schema.get("properties") or {}
         required = schema.get("required") or list(props.keys())
         return {k: synth_args(props.get(k, {})) for k in required}
     if t == "string":
-        return "sample"
+        s = "sample"
+        min_len = schema.get("minLength")
+        max_len = schema.get("maxLength")
+        if isinstance(min_len, int) and len(s) < min_len:
+            s = s + ("x" * (min_len - len(s)))
+        if isinstance(max_len, int) and len(s) > max_len:
+            s = s[:max_len]
+        return s
     if t == "number":
-        return 1.0
+        val = 1.0
+        if "minimum" in schema and val < float(schema["minimum"]):
+            val = float(schema["minimum"])
+        if "exclusiveMinimum" in schema and val <= float(schema["exclusiveMinimum"]):
+            val = float(schema["exclusiveMinimum"]) + 1.0
+        if "maximum" in schema and val > float(schema["maximum"]):
+            val = float(schema["maximum"])
+        if "exclusiveMaximum" in schema and val >= float(schema["exclusiveMaximum"]):
+            val = float(schema["exclusiveMaximum"]) - 1.0
+        return val
     if t == "integer":
-        return 1
+        val_i = 1
+        if "minimum" in schema and val_i < int(schema["minimum"]):
+            val_i = int(schema["minimum"])
+        if "exclusiveMinimum" in schema and val_i <= int(schema["exclusiveMinimum"]):
+            val_i = int(schema["exclusiveMinimum"]) + 1
+        if "maximum" in schema and val_i > int(schema["maximum"]):
+            val_i = int(schema["maximum"])
+        if "exclusiveMaximum" in schema and val_i >= int(schema["exclusiveMaximum"]):
+            val_i = int(schema["exclusiveMaximum"]) - 1
+        return val_i
     if t == "boolean":
         return True
     if t == "array":
         items = schema.get("items")
         n = int(schema.get("minItems") or 1)
-        return [synth_args(items)] * n if isinstance(items, dict) else []
+        return [synth_args(items) for _ in range(n)] if isinstance(items, dict) else []
     if t == "null":
         return None
     return "sample"
+
+
+def _parse_call_entry(entry: Any) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+    name = fn.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    raw_args = fn.get("arguments")
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return {"name": name, "arguments": {}}
+        try:
+            args = json.loads(raw_args)
+        except json.JSONDecodeError as e:
+            return {"name": name, "arguments": None, "parse_error": str(e)}
+        return {"name": name, "arguments": args}
+    return {"name": name, "arguments": raw_args}
 
 
 def normalize_tool_calls(response: Any) -> list[dict[str, Any]]:
     """Extract calls as [{"name": str, "arguments": Any}] from a RunnerResponse.
 
     Prefers response.tool_calls (OpenAI shape, arguments possibly a JSON string);
-    falls back to parsing the text for {"name": ..., "arguments": {...}} (single
-    call or a list of them). Unparseable entries are dropped.
+    falls back to parsing the text for {"name": ..., "arguments": {...}},
+    OpenAI {"function": {...}}, or {"tool_calls": [...]} (single call or list).
+    Malformed JSON string arguments are flagged with ``parse_error`` rather than
+    silently coerced to ``{}``.
     """
     out: list[dict[str, Any]] = []
     raw_calls = getattr(response, "tool_calls", None)
     if raw_calls:
         for c in raw_calls:
-            fn = c.get("function") if isinstance(c.get("function"), dict) else c
-            name = fn.get("name")
-            args = fn.get("arguments")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = None
-            if isinstance(name, str):
-                out.append({"name": name, "arguments": args})
+            parsed = _parse_call_entry(c)
+            if parsed is not None:
+                out.append(parsed)
         return out
     try:
         obj = extract_json(getattr(response, "text", "") or "")
     except ValueError:
         return []
-    candidates = obj if isinstance(obj, list) else [obj]
+    if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
+        candidates = obj["tool_calls"]
+    elif isinstance(obj, list):
+        candidates = obj
+    else:
+        candidates = [obj]
     for c in candidates:
-        if isinstance(c, dict) and isinstance(c.get("name"), str):
-            out.append({"name": c["name"], "arguments": c.get("arguments")})
+        parsed = _parse_call_entry(c)
+        if parsed is not None:
+            out.append(parsed)
     return out
 
 
@@ -140,20 +188,26 @@ class ToolCallScorer:
             tool = find_tool(item.tools, call["name"])
             if tool is None:
                 continue
-            args = call["arguments"] if call["arguments"] is not None else {}
-            try:
-                jsonschema.validate(args, tool_parameters(tool))
-                valid = True
-                err = None
-            except jsonschema.ValidationError as e:
+            if call.get("parse_error"):
                 valid = False
                 err = (
-                    f"arguments for tool {call['name']!r} failed its parameter schema: "
-                    f"{str(e).splitlines()[0]}"
+                    f"arguments for tool {call['name']!r} are not valid JSON: {call['parse_error']}"
                 )[:300]
-            except jsonschema.SchemaError as e:
-                valid = False
-                err = f"tool {call['name']!r} has an invalid parameter schema: {e}".replace("\n", " ")[:300]
+            else:
+                args = call["arguments"] if call["arguments"] is not None else {}
+                try:
+                    jsonschema.validate(args, tool_parameters(tool))
+                    valid = True
+                    err = None
+                except jsonschema.ValidationError as e:
+                    valid = False
+                    err = (
+                        f"arguments for tool {call['name']!r} failed its parameter schema: "
+                        f"{str(e).splitlines()[0]}"
+                    )[:300]
+                except jsonschema.SchemaError as e:
+                    valid = False
+                    err = f"tool {call['name']!r} has an invalid parameter schema: {e}".replace("\n", " ")[:300]
             correct_tool = item.expected_tool is None or call["name"] == item.expected_tool
             detail: dict[str, Any] = {"schema_valid": valid, "called_tool": call["name"],
                                       "expected_tool": item.expected_tool}

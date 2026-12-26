@@ -55,7 +55,7 @@ class OpenAICompatProvider(LLMProvider):
             "temperature": self.cfg.temperature if temperature is None else temperature,
             "max_tokens": self.cfg.max_tokens if max_tokens is None else max_tokens,
         }
-        payload.update(self.cfg.extra.get("request_overrides", {}))
+        payload.update(self.cfg.extra.get("request_overrides") or {})
         try:
             resp = httpx.post(
                 f"{self.base_url}/chat/completions",
@@ -66,12 +66,20 @@ class OpenAICompatProvider(LLMProvider):
             resp.raise_for_status()
         except httpx.HTTPError as e:
             raise ProviderError(f"openai-compat call to {self.base_url} failed: {e}") from e
-        data = resp.json()
         try:
-            text = data["choices"][0]["message"]["content"] or ""
-        except (KeyError, IndexError) as e:
+            data = resp.json()
+        except ValueError as e:
+            raise ProviderError(
+                f"openai-compat server at {self.base_url} returned non-JSON body: {resp.text[:300]!r}"
+            ) from e
+        try:
+            msg = data["choices"][0]["message"]
+            if not isinstance(msg, dict):
+                raise TypeError("message is not an object")
+            text = msg.get("content") or ""
+        except (KeyError, IndexError, TypeError) as e:
             raise ProviderError(f"unexpected response shape from {self.base_url}: {str(data)[:300]}") from e
-        usage = data.get("usage") or {}
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return LLMResponse(
             text=text,
             prompt_tokens=usage.get("prompt_tokens"),
@@ -79,7 +87,9 @@ class OpenAICompatProvider(LLMProvider):
         )
 
     def embed(self, texts: list[str]) -> list[list[float]] | None:
-        model = self.cfg.extra.get("embedding_model") or self.cfg.model
+        if not texts:
+            return []
+        model = self.cfg.extra.get("embedding_model") or self.cfg.model or "default"
         try:
             resp = httpx.post(
                 f"{self.base_url}/embeddings",
@@ -90,6 +100,19 @@ class OpenAICompatProvider(LLMProvider):
             resp.raise_for_status()
         except httpx.HTTPError as e:
             raise ProviderError(f"embeddings call to {self.base_url} failed: {e}") from e
-        data = resp.json()
-        rows = sorted(data.get("data", []), key=lambda d: d.get("index", 0))
-        return [r["embedding"] for r in rows]
+        try:
+            data = resp.json()
+            raw_rows = data.get("data")
+            if not isinstance(raw_rows, list):
+                raise TypeError("missing data array")
+            rows = sorted(raw_rows, key=lambda d: d.get("index", 0))
+            vectors = [r["embedding"] for r in rows]
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise ProviderError(
+                f"unexpected embeddings response shape from {self.base_url}: {resp.text[:300]}"
+            ) from e
+        if len(vectors) != len(texts):
+            raise ProviderError(
+                f"embeddings count mismatch from {self.base_url}: sent {len(texts)} texts, got {len(vectors)}"
+            )
+        return vectors
