@@ -4,7 +4,7 @@ This document maps every requirement in `PRD_Automated_REAP_Pipeline.md` (Draft 
 implements it and the test that exercises it. Every row was earned by reading the implementation and
 the test — not by trusting a name, a docstring, or a comment. Where the build does not do what the PRD
 says, the row says so and the "Deliberate deviations" section explains why. Re-verified **2026-07-11**
-against the repo at `C:\Users\VR\projects\auto-reap`, with the full suite green (`617 passed`).
+against the repo at `C:\Users\VR\projects\auto-reap`, with the full suite green (`626 passed`).
 
 ## Summary
 
@@ -165,4 +165,4 @@ Two rounds of gap-closing produced this state, recorded here so the history is a
   | `_llama_cpp_build` banner parsing — the happy path that actually pins the toolchain for FR-3.5, not just the `"unknown"` fallback | `tests/prune/test_tool_versions.py` |
   | Re-judge on a `judge.version` bump — the behavior that makes excluding `judge.version` from `config_hash` safe; without it the knob would silently be a no-op | `tests/evalharness/test_evaluate.py::test_bumping_judge_version_rejudges_instead_of_reusing` |
 
-Suite at this revision: **617 passed**, ruff clean.
+Suite at this revision: **626 passed**, ruff clean.

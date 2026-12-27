@@ -165,3 +165,18 @@ def test_unenumerable_model_list_does_not_block_the_eval(make_manifest):
 
     respx.get(f"{BASE}/models").mock(return_value=httpx.Response(200, text="not json"))
     _runner(model="whatever").start(make_manifest(), 4096)  # no raise
+
+
+@respx.mock
+def test_runner_reuses_http_client_and_closes_on_stop(make_manifest):
+    respx.get(f"{BASE}/models").mock(return_value=httpx.Response(200, json={"data": []}))
+    respx.post(f"{BASE}/chat/completions").mock(return_value=_chat_response("ok"))
+    runner = _runner()
+    runner.start(make_manifest(), 4096)
+    client = runner._client
+    assert client is not None and not client.is_closed
+    runner.complete("first", max_tokens=8)
+    runner.complete("second", max_tokens=8)
+    assert runner._client is client
+    runner.stop()
+    assert runner._client is None and client.is_closed

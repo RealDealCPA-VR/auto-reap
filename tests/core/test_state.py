@@ -63,3 +63,24 @@ def test_clear_job_and_mark_running_clears_finished_at(tmp_path):
         db.clear_job("sweep", "r0.5")
         assert db.status("sweep", "r0.5") is None
         assert db.jobs("sweep") == []
+
+
+def test_record_metrics_batches_and_upserts(tmp_path):
+    with StateDB(tmp_path / "s.db") as db:
+        db.record_metrics("art-1", {"weighted_score": 0.92, "gates": "PASS", "decode_tps": 44.5})
+        db.record_metrics("art-1", {"gates": "FAIL", "weighted_score": 0.88})
+        assert db.metrics_for("art-1") == {
+            "weighted_score": 0.88,
+            "gates": "FAIL",
+            "decode_tps": 44.5,
+        }
+
+
+def test_record_metrics_rolls_back_atomically_on_error(tmp_path):
+    import pytest
+
+    with StateDB(tmp_path / "s.db") as db:
+        with pytest.raises(TypeError):
+            db.record_metrics("art-bad", {"ok_metric": 1.0, "bad_metric": object()})  # type: ignore[dict-item]
+        assert not db._conn.in_transaction
+        assert db.metrics_for("art-bad") == {}

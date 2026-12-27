@@ -14,30 +14,19 @@ the summary's tool_call_validity, independent of pass/fail.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import jsonschema
 
 from reaplab.core.providers import extract_json
-from reaplab.core.records import EvalRecord
+from reaplab.core.records import EvalRecord, tool_name, tool_parameters
 
 # ---------------------------------------------------------------------------
 # helpers shared with MockRunner (which synthesizes valid calls from the same defs)
 # ---------------------------------------------------------------------------
 
-
-def tool_name(tool: dict[str, Any]) -> str | None:
-    """Name of one tool definition; accepts OpenAI {"type","function":{...}} or flat dicts."""
-    fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-    name = fn.get("name")
-    return name if isinstance(name, str) else None
-
-
-def tool_parameters(tool: dict[str, Any]) -> dict[str, Any]:
-    """JSON schema of one tool's arguments (empty object schema when unspecified)."""
-    fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-    params = fn.get("parameters") or fn.get("input_schema")
-    return params if isinstance(params, dict) else {"type": "object"}
+_SYNTH_MAX_DEPTH = 8
 
 
 def find_tool(tools: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
@@ -47,7 +36,63 @@ def find_tool(tools: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     return None
 
 
-def synth_args(schema: dict[str, Any]) -> Any:
+def _synth_string(schema: dict[str, Any]) -> str:
+    s = "sample"
+    min_len = schema.get("minLength")
+    max_len = schema.get("maxLength")
+    if isinstance(min_len, int) and len(s) < min_len:
+        s += "x" * (min_len - len(s))
+    if isinstance(max_len, int) and len(s) > max_len:
+        s = s[:max_len]
+    return s
+
+
+def _synth_int(schema: dict[str, Any]) -> int:
+    lo: int | None = None
+    hi: int | None = None
+    if "minimum" in schema:
+        lo = math.ceil(float(schema["minimum"]))
+    if "exclusiveMinimum" in schema:
+        excl_lo = math.floor(float(schema["exclusiveMinimum"])) + 1
+        lo = excl_lo if lo is None else max(lo, excl_lo)
+    if "maximum" in schema:
+        hi = math.floor(float(schema["maximum"]))
+    if "exclusiveMaximum" in schema:
+        excl_hi = math.ceil(float(schema["exclusiveMaximum"])) - 1
+        hi = excl_hi if hi is None else min(hi, excl_hi)
+    if (lo is None or 1 >= lo) and (hi is None or 1 <= hi):
+        return 1
+    if lo is not None and hi is not None:
+        return (lo + hi) // 2 if lo <= hi else lo
+    return lo if lo is not None else int(hi)  # type: ignore[arg-type]
+
+
+def _synth_float(schema: dict[str, Any]) -> float:
+    lo: float | None = float(schema["minimum"]) if "minimum" in schema else None
+    lo_strict = False
+    if "exclusiveMinimum" in schema:
+        excl_lo = float(schema["exclusiveMinimum"])
+        if lo is None or excl_lo >= lo:
+            lo, lo_strict = excl_lo, True
+    hi: float | None = float(schema["maximum"]) if "maximum" in schema else None
+    hi_strict = False
+    if "exclusiveMaximum" in schema:
+        excl_hi = float(schema["exclusiveMaximum"])
+        if hi is None or excl_hi <= hi:
+            hi, hi_strict = excl_hi, True
+
+    ok_lo = lo is None or (1.0 > lo if lo_strict else 1.0 >= lo)
+    ok_hi = hi is None or (1.0 < hi if hi_strict else 1.0 <= hi)
+    if ok_lo and ok_hi:
+        return 1.0
+    if lo is not None and hi is not None:
+        return lo + (hi - lo) / 2.0 if lo <= hi else lo
+    if lo is not None:
+        return lo + 1.0 if lo_strict else lo
+    return hi - 1.0 if hi_strict else float(hi)  # type: ignore[operator,arg-type]
+
+
+def synth_args(schema: dict[str, Any], _depth: int = 0) -> Any:
     """Deterministically synthesize a value satisfying a (simple) JSON schema.
 
     Covers the subset domain packs realistically use: object/properties/required,
@@ -56,53 +101,36 @@ def synth_args(schema: dict[str, Any]) -> Any:
     """
     if "const" in schema:
         return schema["const"]
-    if "enum" in schema and schema["enum"]:
+    if schema.get("enum"):
         return schema["enum"][0]
     t = schema.get("type")
     if isinstance(t, list):
         non_null = [x for x in t if x != "null"]
         t = non_null[0] if non_null else (t[0] if t else None)
     if t == "object" or (t is None and "properties" in schema):
+        if _depth >= _SYNTH_MAX_DEPTH:
+            return {}
         props: dict[str, Any] = schema.get("properties") or {}
         required = schema.get("required") or list(props.keys())
-        return {k: synth_args(props.get(k, {})) for k in required}
+        return {k: synth_args(props.get(k, {}), _depth + 1) for k in required}
     if t == "string":
-        s = "sample"
-        min_len = schema.get("minLength")
-        max_len = schema.get("maxLength")
-        if isinstance(min_len, int) and len(s) < min_len:
-            s = s + ("x" * (min_len - len(s)))
-        if isinstance(max_len, int) and len(s) > max_len:
-            s = s[:max_len]
-        return s
+        return _synth_string(schema)
     if t == "number":
-        val = 1.0
-        if "minimum" in schema and val < float(schema["minimum"]):
-            val = float(schema["minimum"])
-        if "exclusiveMinimum" in schema and val <= float(schema["exclusiveMinimum"]):
-            val = float(schema["exclusiveMinimum"]) + 1.0
-        if "maximum" in schema and val > float(schema["maximum"]):
-            val = float(schema["maximum"])
-        if "exclusiveMaximum" in schema and val >= float(schema["exclusiveMaximum"]):
-            val = float(schema["exclusiveMaximum"]) - 1.0
-        return val
+        return _synth_float(schema)
     if t == "integer":
-        val_i = 1
-        if "minimum" in schema and val_i < int(schema["minimum"]):
-            val_i = int(schema["minimum"])
-        if "exclusiveMinimum" in schema and val_i <= int(schema["exclusiveMinimum"]):
-            val_i = int(schema["exclusiveMinimum"]) + 1
-        if "maximum" in schema and val_i > int(schema["maximum"]):
-            val_i = int(schema["maximum"])
-        if "exclusiveMaximum" in schema and val_i >= int(schema["exclusiveMaximum"]):
-            val_i = int(schema["exclusiveMaximum"]) - 1
-        return val_i
+        return _synth_int(schema)
     if t == "boolean":
         return True
     if t == "array":
+        if _depth >= _SYNTH_MAX_DEPTH:
+            return []
         items = schema.get("items")
-        n = int(schema.get("minItems") or 1)
-        return [synth_args(items) for _ in range(n)] if isinstance(items, dict) else []
+        if not isinstance(items, dict):
+            return []
+        min_items = int(schema.get("minItems") or 1)
+        max_items = schema.get("maxItems")
+        n = min(min_items, int(max_items)) if isinstance(max_items, int) else min_items
+        return [synth_args(items, _depth + 1) for _ in range(max(0, n))]
     if t == "null":
         return None
     return "sample"

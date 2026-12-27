@@ -233,3 +233,23 @@ def test_generate_datasets_resume_false_regenerates(make_spec, tmp_path):
     cal2, ev2 = generate_datasets(spec, ws, provider=p2, resume=False)
     assert (cal2, ev2) == (cal1, ev1)
     assert read_jsonl(ev2, EvalRecord)[0].prompt == EVAL_ITEMS[2]["prompt"]
+
+
+def test_provider_gen_accepts_flat_tool_definitions():
+    from reaplab.core.config import DomainPack, DomainSpec
+    from reaplab.core.records import TaskType
+    from reaplab.datagen.provider_gen import generate_domain_via_provider
+
+    flat_tools = [
+        {"name": "search_ledger", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}},
+        {"name": "post_entry", "parameters": {"type": "object", "properties": {"amt": {"type": "number"}}}},
+    ]
+    dom = DomainSpec(name="ledger_tools", description="Ledger tools", task_type=TaskType.TOOL_CALL, tools=flat_tools)
+    pack = DomainPack(name="acct", description="Accounting", domains=[dom])
+    entries = [
+        {"prompt": "Find all utilities entries from March.", "expected_tool": "search_ledger"},
+        {"prompt": "Record a $400 deposit.", "expected_tool": "post_entry"},
+    ]
+    provider = _provider({"BATCH-TAG: eval/ledger_tools/0": json.dumps(entries)})
+    items = generate_domain_via_provider(dom, pack, provider, "eval", 2)
+    assert [it["expected_tool"] for it in items] == ["search_ledger", "post_entry"]

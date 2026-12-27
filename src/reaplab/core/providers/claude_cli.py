@@ -58,6 +58,7 @@ class ClaudeCliProvider(LLMProvider):
                 encoding="utf-8",
                 errors="replace",
                 timeout=self.cfg.timeout_s,
+                check=False,
             )
         except subprocess.TimeoutExpired as e:
             raise ProviderError(f"claude CLI timed out after {self.cfg.timeout_s}s") from e

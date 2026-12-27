@@ -19,6 +19,7 @@ with prompt_per_second / predicted_per_second; other servers simply ignore it).
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import random
 import subprocess
@@ -99,6 +100,7 @@ def _chat_completion(
     max_tokens: int,
     temperature: float,
     timeout_s: float,
+    client: httpx.Client | None = None,
 ) -> RunnerResponse:
     """POST /chat/completions in OpenAI shape; surfaces tool_calls and llama-server timings."""
     payload: dict[str, Any] = {
@@ -111,8 +113,9 @@ def _chat_completion(
     if tools:
         payload["tools"] = tools
     t0 = time.monotonic()
+    post = client.post if client is not None else httpx.post
     try:
-        resp = httpx.post(f"{base_url}/chat/completions", json=payload, timeout=timeout_s)
+        resp = post(f"{base_url}/chat/completions", json=payload, timeout=timeout_s)
         resp.raise_for_status()
     except httpx.HTTPError as e:
         raise RunnerError(
@@ -189,6 +192,7 @@ class OpenAICompatRunner(ModelRunner):
         self.load_time_s = None
         self.peak_vram_mb = None
         self._manifest: ArtifactManifest | None = None
+        self._client: httpx.Client | None = None
         self.served_models: list[str] = []
 
     @property
@@ -203,36 +207,45 @@ class OpenAICompatRunner(ModelRunner):
         return manifest.artifact_id if manifest else "default"
 
     def start(self, manifest: ArtifactManifest, context: int) -> None:
+        self.stop()
         self._manifest = manifest
+        client = httpx.Client(timeout=self.timeout_s)
         try:
-            resp = httpx.get(f"{self.base_url}/models", timeout=min(self.timeout_s, 30.0))
-            resp.raise_for_status()
-        except httpx.HTTPError as e:
-            raise RunnerError(
-                f"no OpenAI-compatible server answered at {self.base_url} ({e}). "
-                "Start one first — e.g. LM Studio's server ('lms server start', default "
-                "http://localhost:1234/v1) or llama-server — and load the model "
-                f"for artifact {manifest.artifact_id!r}, or set runtime.kind to "
-                "'llama-server' so reap-lab launches it for you."
-            ) from e
-        self.served_models = _served_model_names(resp)
-        wanted = self.requested_model(manifest)
-        # Only enforce when the server actually enumerates its models: some
-        # OpenAI-compatible servers answer /models with an empty or non-standard
-        # body, and a runner must not refuse to evaluate on that alone.
-        if self.served_models and wanted not in self.served_models:
-            served = ", ".join(repr(m) for m in self.served_models[:10])
-            raise RunnerError(
-                f"the server at {self.base_url} does not serve a model named {wanted!r} "
-                f"(it serves: {served}). Set runtime.model in your sweep YAML to one of "
-                "those names — reap-lab cannot load a GGUF into a server it did not "
-                f"launch, so the artifact {manifest.artifact_id!r} must already be loaded "
-                "there. Use runtime.kind: llama-server to have reap-lab launch the "
-                "artifact itself."
-            )
+            try:
+                resp = client.get(f"{self.base_url}/models", timeout=min(self.timeout_s, 30.0))
+                resp.raise_for_status()
+            except httpx.HTTPError as e:
+                raise RunnerError(
+                    f"no OpenAI-compatible server answered at {self.base_url} ({e}). "
+                    "Start one first — e.g. LM Studio's server ('lms server start', default "
+                    "http://localhost:1234/v1) or llama-server — and load the model "
+                    f"for artifact {manifest.artifact_id!r}, or set runtime.kind to "
+                    "'llama-server' so reap-lab launches it for you."
+                ) from e
+            self.served_models = _served_model_names(resp)
+            wanted = self.requested_model(manifest)
+            # Only enforce when the server actually enumerates its models: some
+            # OpenAI-compatible servers answer /models with an empty or non-standard
+            # body, and a runner must not refuse to evaluate on that alone.
+            if self.served_models and wanted not in self.served_models:
+                served = ", ".join(repr(m) for m in self.served_models[:10])
+                raise RunnerError(
+                    f"the server at {self.base_url} does not serve a model named {wanted!r} "
+                    f"(it serves: {served}). Set runtime.model in your sweep YAML to one of "
+                    "those names — reap-lab cannot load a GGUF into a server it did not "
+                    f"launch, so the artifact {manifest.artifact_id!r} must already be loaded "
+                    "there. Use runtime.kind: llama-server to have reap-lab launch the "
+                    "artifact itself."
+                )
+        except BaseException:
+            client.close()
+            raise
+        self._client = client
 
-    def stop(self) -> None:  # nothing was launched; nothing to tear down
-        return None
+    def stop(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def complete(
         self,
@@ -252,6 +265,7 @@ class OpenAICompatRunner(ModelRunner):
             max_tokens=max_tokens,
             temperature=temperature,
             timeout_s=self.timeout_s,
+            client=self._client,
         )
 
 
@@ -347,6 +361,7 @@ class LlamaServerRunner(ModelRunner):
         self._vram_poll_cmd = vram_poll_cmd
         self._proc: Any | None = None
         self._poller: _VramPoller | None = None
+        self._client: httpx.Client | None = None
         self.load_time_s = None
         self._peak_vram_mb: float | None = None
 
@@ -463,16 +478,20 @@ class LlamaServerRunner(ModelRunner):
                         "load; raise LlamaServerRunner.HEALTH_TIMEOUT_S or check VRAM with nvidia-smi."
                     )
                 self._sleep(self.POLL_INTERVAL_S)
+            self.load_time_s = time.monotonic() - t0
+            self._peak_vram_mb = None  # fresh server, fresh peak
+            self._client = httpx.Client(timeout=600.0)
+            self._poller = _VramPoller(run_cmd=self._vram_poll_cmd)
+            self._poller.start()
+            self._poller.wait_initial(timeout=1.5)
         except BaseException:
             self.stop()
             raise
-        self.load_time_s = time.monotonic() - t0
-        self._peak_vram_mb = None  # fresh server, fresh peak
-        self._poller = _VramPoller(run_cmd=self._vram_poll_cmd)
-        self._poller.start()
-        self._poller.wait_initial(timeout=1.5)
 
     def stop(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
         if self._poller is not None:
             poller = self._poller
             poller.stop()
@@ -515,6 +534,7 @@ class LlamaServerRunner(ModelRunner):
             max_tokens=max_tokens,
             temperature=temperature,
             timeout_s=600.0,
+            client=self._client,
         )
 
 
@@ -536,7 +556,7 @@ def _quality_for_retention(retention: float | None) -> float:
         hi_r, hi_q = _QUALITY_ANCHORS[1]
         slope = (hi_q - lo_q) / (hi_r - lo_r)
         return max(0.1, lo_q - (lo_r - r) * slope)
-    for (r0, q0), (r1, q1) in zip(_QUALITY_ANCHORS, _QUALITY_ANCHORS[1:], strict=False):
+    for (r0, q0), (r1, q1) in itertools.pairwise(_QUALITY_ANCHORS):
         if r <= r1:
             return q0 + (q1 - q0) * (r - r0) / (r1 - r0)
     return _QUALITY_ANCHORS[-1][1]

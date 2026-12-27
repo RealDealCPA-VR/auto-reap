@@ -410,7 +410,13 @@ def test_wizard_downgrades_json_schema_without_schema_and_renames_reserved():
 
 
 def test_doctor_flags_local_offload_on_windows_bad_quant_and_bad_embedding(tmp_path, monkeypatch):
+    from reaplab.cli import doctor as doctor_mod
     from reaplab.prune import profiles
+
+    # Isolate spec-validation checks from live localhost/GPU/CLI probes
+    monkeypatch.setattr(doctor_mod, "_check_lmstudio", lambda spec: ("LM Studio", "OK", "stub"))
+    monkeypatch.setattr(doctor_mod, "_check_claude_cli", lambda: ("claude CLI", "OK", "stub"))
+    monkeypatch.setattr(doctor_mod, "_check_gpu", lambda: ("GPU", "OK", "stub"))
 
     # Bad quant typo in sweep spec -> doctor reports FAIL
     q_dir = tmp_path / "q"
@@ -462,3 +468,17 @@ def test_doctor_flags_local_offload_on_windows_bad_quant_and_bad_embedding(tmp_p
     res_bm = runner.invoke(app, ["doctor", mismatch_base, "--strict"])
     assert res_bm.exit_code == 1
     assert "Q5_K_M" in plain(res_bm) and "Q4_K_M" in plain(res_bm)
+
+    # Post-parse spec failure (bad quant) must NOT suppress downstream spec-dependent checks
+    combo_dir = tmp_path / "combo"
+    combo_dir.mkdir()
+    combo = _mini_spec(
+        combo_dir,
+        quants=["q4km"],
+        prune={"execution_profile": "local-offload"},
+    )
+    res_combo = runner.invoke(app, ["doctor", combo, "--strict"])
+    assert res_combo.exit_code == 1
+    out_combo = plain(res_combo)
+    assert "Q4_K_M" in out_combo
+    assert "local-offload cannot run on Windows" in out_combo

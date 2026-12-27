@@ -231,7 +231,7 @@ def _run_tool(argv: list[str], *, what: str) -> None:
     """Run one llama.cpp tool; on failure raise a PruneError carrying the output tail."""
     try:
         result = subprocess.run(  # noqa: S603 - list argv, no shell
-            argv, capture_output=True, text=True, encoding="utf-8", errors="replace"
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
         )
     except FileNotFoundError as e:
         raise ToolNotFoundError(f"{what}: executable not found: {argv[0]}\n" + _INSTALL_HINT) from e

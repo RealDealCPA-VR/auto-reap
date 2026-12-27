@@ -172,3 +172,28 @@ def test_instance_from_schema_respects_const_null_and_bounds():
     assert 0.0 < inst["ratio"] <= 1.0
     assert 20 <= len(inst["code"]) <= 25
     assert len(inst["tags"]) == 3
+
+
+def test_procedural_tool_call_supports_flat_tool_definitions():
+    from reaplab.core.config import DomainPack, DomainSpec
+    from reaplab.core.records import TaskType
+    from reaplab.datagen.procedural import generate_procedural_items
+
+    flat_tools = [
+        {
+            "name": "lookup_invoice",
+            "description": "Fetch an invoice by ID.",
+            "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+        },
+        {
+            "name": "flag_duplicate",
+            "description": "Mark an invoice as a duplicate.",
+            "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+        },
+    ]
+    dom = DomainSpec(name="ap_tools", description="AP tooling", task_type=TaskType.TOOL_CALL, tools=flat_tools)
+    pack = DomainPack(name="ap", description="AP", domains=[dom])
+    items = generate_procedural_items(dom, pack, seed=7, split="eval", n=6)
+    assert len(items) == 6
+    assert all(it["expected_tool"] in {"lookup_invoice", "flag_duplicate"} for it in items)
+    assert any("invoice" in it["prompt"].lower() for it in items)

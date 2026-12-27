@@ -237,7 +237,9 @@ def generate_datasets(
     """
     config_hash = spec.config_hash()
     workspace.ensure(config_hash)
-    cal_path, eval_path = dataset_paths(spec, workspace)
+    data_dir = workspace.data_dir(config_hash)
+    cal_path = data_dir / CALIBRATION_FILENAME
+    eval_path = data_dir / EVAL_FILENAME
 
     if resume and cal_path.exists() and eval_path.exists():
         log.info("datagen: reusing existing datasets for config %s: %s, %s",
@@ -316,7 +318,7 @@ def generate_datasets(
                 "dedup filter dropped %d of %d eval items (%s backend, threshold %.2f)",
                 len(report.dropped), report.eval_in, report.backend, report.threshold,
             )
-        report_path = dedup_report_path(spec, workspace)
+        report_path = data_dir / DEDUP_REPORT_FILENAME
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8", newline="\n")
 
@@ -324,7 +326,7 @@ def generate_datasets(
         n_cal = write_jsonl(cal_path, cal_records)
         n_eval = write_jsonl(eval_path, kept_eval)
         audit_path = write_audit_sample(
-            kept_eval, audit_sample_path(spec, workspace), seed=seed
+            kept_eval, data_dir / AUDIT_SAMPLE_FILENAME, seed=seed
         )
         log.info(
             "datasets written: %s (%d), %s (%d); audit sample: %s",

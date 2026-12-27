@@ -27,7 +27,7 @@ import jsonschema
 from pydantic import BaseModel
 
 from reaplab.core.config import DataCfg, DomainPack, DomainSpec
-from reaplab.core.records import TaskType
+from reaplab.core.records import TaskType, tool_name, tool_parameters
 
 # Contract names (consumed by evalharness/orchestrate): these exact domain
 # strings mark the special suites that are excluded from weighted quality and
@@ -99,7 +99,7 @@ def largest_remainder(total: int, weights: dict[str, float]) -> dict[str, int]:
     return counts
 
 
-def _validate_pack_for_generation(pack: DomainPack) -> None:
+def validate_pack_for_generation(pack: DomainPack) -> None:
     """Fail fast on pack-authoring mistakes with instructive messages."""
     problems: list[str] = []
     for d in pack.domains:
@@ -112,21 +112,19 @@ def _validate_pack_for_generation(pack: DomainPack) -> None:
                 )
             else:
                 for idx, tool in enumerate(d.tools):
-                    fn = tool.get("function") if isinstance(tool, dict) else None
-                    tname = (fn if isinstance(fn, dict) else tool).get("name") if isinstance(tool, dict) else None
-                    if not isinstance(tname, str) or not tname.strip():
+                    tname = tool_name(tool)
+                    if not tname:
                         problems.append(
                             f"domain {d.name!r} tool[{idx}] is missing a valid function name."
                         )
-                    params = (fn if isinstance(fn, dict) else tool).get("parameters") if isinstance(tool, dict) else None
-                    if isinstance(params, dict):
-                        try:
-                            jsonschema.validators.validator_for(params).check_schema(params)
-                        except jsonschema.SchemaError as e:
-                            problems.append(
-                                f"domain {d.name!r} tool {tname!r} has an invalid parameter schema: "
-                                f"{str(e).splitlines()[0]}"
-                            )
+                    params = tool_parameters(tool)
+                    try:
+                        jsonschema.validators.validator_for(params).check_schema(params)
+                    except jsonschema.SchemaError as e:
+                        problems.append(
+                            f"domain {d.name!r} tool {tname!r} has an invalid parameter schema: "
+                            f"{str(e).splitlines()[0]}"
+                        )
         if d.task_type == TaskType.JSON_SCHEMA:
             if not d.json_schema:
                 problems.append(
@@ -164,22 +162,21 @@ def plan_counts(pack: DomainPack, data: DataCfg, *, seed: int = 42) -> Generatio
     - refusal suites are eval-only and additive on top of ``eval_size``;
     - long-context sub-counts derive from ``data.long_context_share``.
     """
-    _validate_pack_for_generation(pack)
+    validate_pack_for_generation(pack)
     weights = pack.normalized_weights()
     cal = largest_remainder(data.calibration_size, weights)
     ev = largest_remainder(data.eval_size, weights)
 
-    allocations: list[DomainAllocation] = []
-    for d in pack.domains:
-        allocations.append(
-            DomainAllocation(
-                spec=d,
-                cal_count=cal[d.name],
-                eval_count=ev[d.name],
-                long_context_cal=_long_context_count(d, cal[d.name], data.long_context_share),
-                long_context_eval=_long_context_count(d, ev[d.name], data.long_context_share),
-            )
+    allocations = [
+        DomainAllocation(
+            spec=d,
+            cal_count=cal[d.name],
+            eval_count=ev[d.name],
+            long_context_cal=_long_context_count(d, cal[d.name], data.long_context_share),
+            long_context_eval=_long_context_count(d, ev[d.name], data.long_context_share),
         )
+        for d in pack.domains
+    ]
 
     if pack.include_refusal_suites:
         benign = DomainSpec(

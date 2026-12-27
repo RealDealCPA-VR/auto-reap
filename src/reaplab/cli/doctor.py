@@ -27,7 +27,9 @@ _LLAMA_RELEASES = "https://github.com/ggml-org/llama.cpp/releases (win-cuda zip 
 
 def _run(cmd: list[str], timeout: float = 10.0) -> str | None:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout, check=False
+        )
         if proc.returncode == 0:
             return proc.stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
@@ -112,7 +114,10 @@ def _check_lmstudio(spec: SweepSpec | None) -> Check:
             "is installed if you expect the model to appear in its UI"
         )
     try:
-        resp = httpx.get("http://localhost:1234/v1/models", timeout=2.0)
+        resp = httpx.get(
+            "http://localhost:1234/v1/models",
+            timeout=httpx.Timeout(2.0, connect=0.4),
+        )
         if resp.status_code < 400:
             bits.append("server responding on :1234")
         else:
@@ -253,44 +258,56 @@ def _check_embedding_provider(spec: SweepSpec) -> Check:
     return _check_provider("embedding provider", cfg)
 
 
+def _check_spec(spec_path: Path) -> tuple[SweepSpec | None, Check]:
+    spec: SweepSpec | None = None
+    try:
+        from reaplab.datagen.planning import validate_pack_for_generation  # noqa: PLC0415
+        from reaplab.prune.baseline import user_baseline_quant  # noqa: PLC0415
+        from reaplab.prune.runner import validated_quants  # noqa: PLC0415
+
+        spec = SweepSpec.from_yaml(spec_path)
+        pack = DomainPack.from_yaml(spec.domain_pack)
+        validate_pack_for_generation(pack)
+        quants = validated_quants(spec)
+        for field_name in ("calibration", "eval", "baseline_gguf"):
+            val = getattr(spec, field_name)
+            if val and not Path(val).exists():
+                raise FileNotFoundError(f"spec.{field_name} not found at {val}")
+        if spec.include_baseline and spec.baseline_gguf:
+            bquant, _ = user_baseline_quant(spec)
+            uncovered = [q for q in quants if q != bquant]
+            if uncovered:
+                raise ValueError(
+                    f"baseline_gguf covers {bquant} only, not {', '.join(uncovered)}"
+                )
+        return spec, (
+            "sweep spec",
+            "OK",
+            f"{spec_path} (pack '{pack.name}', {len(pack.domains)} domains)",
+        )
+    except Exception as e:  # noqa: BLE001 - any spec error is a finding, not a crash
+        return spec, ("sweep spec", "FAIL", f"{spec_path}: {e}")
+
+
 def run_doctor(console: Console, spec_path: Path | None = None, strict: bool = False) -> int:
     """Print the checkup table; returns the exit code (1 when strict and any FAIL)."""
     spec: SweepSpec | None = None
     checks: list[Check] = [_check_python()]
 
     if spec_path is not None:
-        try:
-            from reaplab.datagen.planning import _validate_pack_for_generation  # noqa: PLC0415
-            from reaplab.prune.baseline import _user_baseline_quant  # noqa: PLC0415
-            from reaplab.prune.runner import validated_quants  # noqa: PLC0415
+        spec, spec_check = _check_spec(spec_path)
+        checks.append(spec_check)
 
-            spec = SweepSpec.from_yaml(spec_path)
-            pack = DomainPack.from_yaml(spec.domain_pack)
-            _validate_pack_for_generation(pack)
-            quants = validated_quants(spec)
-            for field_name in ("calibration", "eval", "baseline_gguf"):
-                val = getattr(spec, field_name)
-                if val and not Path(val).exists():
-                    raise FileNotFoundError(f"spec.{field_name} not found at {val}")
-            if spec.include_baseline and spec.baseline_gguf:
-                bquant, _ = _user_baseline_quant(spec)
-                uncovered = [q for q in quants if q != bquant]
-                if uncovered:
-                    raise ValueError(
-                        f"baseline_gguf covers {bquant} only, not {', '.join(uncovered)}"
-                    )
-            checks.append(("sweep spec", "OK", f"{spec_path} (pack '{pack.name}', {len(pack.domains)} domains)"))
-        except Exception as e:  # noqa: BLE001 - any spec error is a finding, not a crash
-            checks.append(("sweep spec", "FAIL", f"{spec_path}: {e}"))
-
-    checks.append(_check_claude_cli())
-    checks.append(_check_llamacpp(spec))
-    checks.append(_check_llama_server(spec))
-    checks.append(_check_gpu())
-    checks.append(_check_lmstudio(spec))
-    checks.append(_check_disk(spec))
-    checks.append(_check_git_uv(spec))
-    checks.append(_check_license(spec))
+    checks.extend([
+        _check_claude_cli(),
+        _check_llamacpp(spec),
+        _check_llama_server(spec),
+        _check_gpu(),
+        _check_lmstudio(spec),
+        _check_disk(spec),
+        _check_git_uv(spec),
+        _check_license(spec),
+    ])
     if spec is not None:
         profile_check = _check_prune_profile(spec)
         if profile_check is not None:

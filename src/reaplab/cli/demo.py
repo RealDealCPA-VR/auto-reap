@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import yaml
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -144,7 +145,6 @@ def run_demo(
     # Use sibling pack filename so demo-sweep.yaml resolves whether invoked from CWD
     # or from inside the demo directory (content hash is identical either way).
     spec_path = workspace / "demo-sweep.yaml"
-    import yaml  # noqa: PLC0415
 
     dumped = spec.model_dump(mode="json", exclude_none=True)
     dumped["domain_pack"] = "demo-pack.yaml"

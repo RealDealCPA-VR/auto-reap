@@ -67,7 +67,7 @@ def model_slug(model_id: str) -> str:
     harmless because artifact paths are namespaced by config hash, and model_id is
     part of the hash — the two never share a directory.
     """
-    return model_id.split("/")[-1]
+    return model_id.rsplit("/", 1)[-1]
 
 
 def artifacts_dir(workspace: Workspace, config_hash: str) -> Path:
@@ -141,6 +141,7 @@ def _llama_cpp_build(quantize_bin: str) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=20,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
@@ -226,6 +227,99 @@ def ensure_calibration_dataset(
     return calib_to_dataset_dir(Path(calibration_path), dataset_dir)
 
 
+def _ensure_pruned_checkpoint(
+    spec: SweepSpec,
+    retention: float,
+    dataset_dir: Path,
+    hf_dir: Path,
+    config_hash: str,
+    workspace: Workspace,
+    state: StateDB,
+    *,
+    mock: bool,
+    resume: bool,
+) -> tuple[Path, float, float | None, str | None, dict[str, Any] | None]:
+    """Run or resume the REAP prune stage; returns (hf_dir, prune_s, peak_mem_gb, note, stats)."""
+    stage, key = prune_stage(retention)
+    rtag = retention_tag(retention)
+    prune_work_dir = workspace.run_dir(config_hash) / "prune"
+
+    if resume and state.is_done(stage, key) and (hf_dir / "config.json").exists():
+        # resume: the checkpoint is under THIS config's artifact dir, so it is ours
+        prune_meta = state.meta(stage, key)
+        return (
+            hf_dir,
+            0.0,
+            prune_meta.get("peak_mem_gb"),
+            prune_meta.get("peak_mem_note"),
+            prune_meta.get("saliency_stats"),
+        )
+
+    if not resume:
+        if hf_dir.exists():
+            shutil.rmtree(hf_dir)
+        (prune_work_dir / f"pruned_{rtag}.tar.gz").unlink(missing_ok=True)
+    profile = profiles.get_profile(
+        # per-config work dir: a tarball produced for a DIFFERENT pack (hence
+        # different calibration data) must never be picked up as this config's
+        # pruned checkpoint just because it shares a retention value
+        spec,
+        work_dir=prune_work_dir,
+        log_dir=workspace.logs(config_hash),
+    )
+    state.mark_running(stage, key)
+    t0 = time.monotonic()
+    try:
+        hf_dir = Path(profile.run_prune(spec, retention, dataset_dir, hf_dir))
+    except NeedsManualStep as e:
+        # not a failure: the sweep is waiting on the user (contract C6)
+        state.mark_manual(stage, key, str(e))
+        raise
+    except Exception as e:
+        state.mark_failed(stage, key, str(e))
+        raise
+    prune_s = time.monotonic() - t0
+    peak_mem_gb = profile.peak_mem_gb
+    peak_mem_note = None if peak_mem_gb is not None else profile.peak_mem_note
+    saliency_stats = None if mock else read_expert_stats(hf_dir)
+    state.mark_done(
+        stage,
+        key,
+        meta={
+            "path": str(hf_dir),
+            "peak_mem_gb": peak_mem_gb,
+            "peak_mem_note": peak_mem_note,
+            "saliency_stats": saliency_stats,
+        },
+    )
+    return hf_dir, prune_s, peak_mem_gb, peak_mem_note, saliency_stats
+
+
+def _ensure_bf16_gguf(
+    spec: SweepSpec,
+    hf_dir: Path,
+    bf16_path: Path,
+    rtag: str,
+    *,
+    mock: bool,
+    resume: bool,
+) -> tuple[gguf.LlamaCppTools | None, float]:
+    """Convert pruned HF checkpoint to a shared bf16 GGUF if missing or forced."""
+    if resume and bf16_path.exists():
+        return None, 0.0
+    t0 = time.monotonic()
+    tools: gguf.LlamaCppTools | None = None
+    if mock:
+        gguf.write_fake_gguf(bf16_path, seed=f"{spec.model_id}|{rtag}|bf16")
+    else:
+        tools = gguf.LlamaCppTools.discover(
+            convert_script=spec.prune.convert_script,
+            quantize_bin=spec.prune.llama_quantize,
+        )
+        gguf.convert_to_gguf(hf_dir, bf16_path, tools, outtype="bf16")
+    return tools, time.monotonic() - t0
+
+
 def build_artifacts(
     spec: SweepSpec,
     retention: float,
@@ -262,76 +356,20 @@ def build_artifacts(
 
     dataset_dir = ensure_calibration_dataset(calibration_path, workspace, config_hash, resume=resume)
 
-    # -- prune stage --------------------------------------------------------
-    stage, key = prune_stage(retention)
-    hf_dir = art_dir / f"{slug}-{rtag}-hf"
-    prune_work_dir = workspace.run_dir(config_hash) / "prune"
-    prune_meta = state.meta(stage, key)
-    prune_s = 0.0
-    peak_mem_gb: float | None = None
-    peak_mem_note: str | None = None
-    saliency_stats: dict[str, Any] | None = None
+    hf_dir, prune_s, peak_mem_gb, peak_mem_note, saliency_stats = _ensure_pruned_checkpoint(
+        spec,
+        retention,
+        dataset_dir,
+        art_dir / f"{slug}-{rtag}-hf",
+        config_hash,
+        workspace,
+        state,
+        mock=mock,
+        resume=resume,
+    )
 
-    if resume and state.is_done(stage, key) and (hf_dir / "config.json").exists():
-        # resume: the checkpoint is under THIS config's artifact dir, so it is ours
-        peak_mem_gb = prune_meta.get("peak_mem_gb")
-        peak_mem_note = prune_meta.get("peak_mem_note")
-        saliency_stats = prune_meta.get("saliency_stats")
-    else:
-        if not resume:
-            if hf_dir.exists():
-                shutil.rmtree(hf_dir)
-            (prune_work_dir / f"pruned_{rtag}.tar.gz").unlink(missing_ok=True)
-        profile = profiles.get_profile(
-            # per-config work dir: a tarball produced for a DIFFERENT pack (hence
-            # different calibration data) must never be picked up as this config's
-            # pruned checkpoint just because it shares a retention value
-            spec,
-            work_dir=prune_work_dir,
-            log_dir=workspace.logs(config_hash),
-        )
-        state.mark_running(stage, key)
-        t0 = time.monotonic()
-        try:
-            hf_dir = Path(profile.run_prune(spec, retention, dataset_dir, hf_dir))
-        except NeedsManualStep as e:
-            # not a failure: the sweep is waiting on the user (contract C6)
-            state.mark_manual(stage, key, str(e))
-            raise
-        except Exception as e:
-            state.mark_failed(stage, key, str(e))
-            raise
-        prune_s = time.monotonic() - t0
-        peak_mem_gb = profile.peak_mem_gb
-        peak_mem_note = None if peak_mem_gb is not None else profile.peak_mem_note
-        if not mock:
-            saliency_stats = read_expert_stats(hf_dir)
-        state.mark_done(
-            stage,
-            key,
-            meta={
-                "path": str(hf_dir),
-                "peak_mem_gb": peak_mem_gb,
-                "peak_mem_note": peak_mem_note,
-                "saliency_stats": saliency_stats,
-            },
-        )
-
-    # -- bf16 conversion (shared across the quant grid) ----------------------
     bf16_path = art_dir / f"{slug}-{rtag}-bf16.gguf"
-    tools: gguf.LlamaCppTools | None = None
-    bf16_s = 0.0
-    if not resume or not bf16_path.exists():
-        t0 = time.monotonic()
-        if mock:
-            gguf.write_fake_gguf(bf16_path, seed=f"{spec.model_id}|{rtag}|bf16")
-        else:
-            tools = gguf.LlamaCppTools.discover(
-                convert_script=spec.prune.convert_script,
-                quantize_bin=spec.prune.llama_quantize,
-            )
-            gguf.convert_to_gguf(hf_dir, bf16_path, tools, outtype="bf16")
-        bf16_s = time.monotonic() - t0
+    tools, bf16_s = _ensure_bf16_gguf(spec, hf_dir, bf16_path, rtag, mock=mock, resume=resume)
 
     # -- quant grid -----------------------------------------------------------
     # Shared prune_s + bf16_s are attributed to the FIRST built quant so summing

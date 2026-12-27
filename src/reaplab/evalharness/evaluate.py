@@ -305,14 +305,15 @@ def evaluate_artifact(
 
     # -- raw metrics into state (report queries) --------------------------------
     aid = manifest.artifact_id
-    for domain, mean in domain_scores.items():
-        state.record_metric(aid, f"domain:{domain}", mean)
+    metrics_batch: dict[str, float | str] = {
+        f"domain:{domain}": mean for domain, mean in domain_scores.items()
+    }
     if false_refusal_rate is not None:
-        state.record_metric(aid, "false_refusal_rate", false_refusal_rate)
+        metrics_batch["false_refusal_rate"] = false_refusal_rate
     if should_refuse_pass_rate is not None:
-        state.record_metric(aid, "should_refuse_pass_rate", should_refuse_pass_rate)
+        metrics_batch["should_refuse_pass_rate"] = should_refuse_pass_rate
     if tool_call_validity is not None:
-        state.record_metric(aid, "tool_call_validity", tool_call_validity)
+        metrics_batch["tool_call_validity"] = tool_call_validity
     for ctx_str, pm in perf.items():
         for field, metric in (
             ("prefill_tps", f"prefill_tps@{ctx_str}"),
@@ -321,7 +322,8 @@ def evaluate_artifact(
             ("load_time_s", f"load_time_s@{ctx_str}"),
         ):
             if pm.get(field) is not None:
-                state.record_metric(aid, metric, pm[field])
+                metrics_batch[metric] = pm[field]
+    state.record_metrics(aid, metrics_batch)
 
     return {
         "artifact_id": aid,

@@ -19,6 +19,7 @@ workspace/
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 
@@ -76,18 +77,18 @@ class Workspace:
         return self
 
 
-def free_disk_gb(path: str | Path = ".") -> float:
-    """Free space on the volume that actually holds `path` (sweep guard, PRD FR-4.2).
-
-    Measures the deepest existing ancestor of `path`, not the drive anchor — on
-    systems where the workspace sits on a mounted volume, the anchor would report
-    the wrong disk."""
-    import shutil
-
+def free_disk_bytes(path: str | Path = ".") -> int:
+    """Free bytes on the volume holding `path` (walks up to the deepest existing ancestor,
+    since the target path may not exist yet and mounted volumes differ from drive anchors)."""
     p = Path(path).resolve()
     while not p.exists():
         parent = p.parent
         if parent == p:
             break
         p = parent
-    return shutil.disk_usage(p).free / 1e9
+    return shutil.disk_usage(p).free
+
+
+def free_disk_gb(path: str | Path = ".") -> float:
+    """Free space in GB on the volume that actually holds `path` (sweep guard, PRD FR-4.2)."""
+    return free_disk_bytes(path) / 1e9

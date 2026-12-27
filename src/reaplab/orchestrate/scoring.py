@@ -103,14 +103,29 @@ def _normalize_perf(perf: Mapping[Any, Any] | None) -> dict[str, dict[str, Any]]
     whether values arrived as PerfMetrics instances or dumped dicts."""
     out: dict[str, dict[str, Any]] = {}
     for key, value in (perf or {}).items():
-        if hasattr(value, "model_dump"):
-            value = value.model_dump()
-        out[str(key)] = dict(value)
+        dumped = value.model_dump() if hasattr(value, "model_dump") else value
+        out[str(key)] = dict(dumped)
     return out
 
 
 def _ctx_order(key: str) -> int:
     return int(key) if key.isdigit() else -1
+
+
+def perf_metric(
+    perf: Mapping[Any, Any] | None, context: int, field_name: str
+) -> float | None:
+    """Read one PerfMetrics field at `context`, falling back to the largest measured
+    context so gates and report rows stay informative on partial perf maps."""
+    norm = _normalize_perf(perf)
+    entry = norm.get(str(context))
+    if entry is not None and entry.get(field_name) is not None:
+        return float(entry[field_name])
+    for key in sorted(norm, key=_ctx_order, reverse=True):
+        val = norm[key].get(field_name)
+        if val is not None:
+            return float(val)
+    return None
 
 
 def _weighted_of(summary: Mapping[str, Any] | None, pack: DomainPack | None) -> float | None:
@@ -403,12 +418,7 @@ def evaluate_gates(
         )
 
     # 7. Decode throughput — advisory, never blocking.
-    tps = ctx_entry.get("decode_tps")
-    if tps is None:
-        for key in sorted(perf, key=_ctx_order, reverse=True):
-            if perf[key].get("decode_tps") is not None:
-                tps = perf[key]["decode_tps"]
-                break
+    tps = perf_metric(perf, gates.min_context, "decode_tps")
     if gates.min_decode_tps is None:
         results.append(
             GateResult(

@@ -26,6 +26,8 @@ boilerplate must not read as similarity.
 from __future__ import annotations
 
 import math
+import operator
+from collections.abc import Callable
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -79,11 +81,9 @@ def _record_text(
     return comparable_text(prompt)
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
-    num = sum(x * y for x, y in zip(a, b, strict=True))
-    da = math.sqrt(sum(x * x for x in a))
-    db = math.sqrt(sum(x * x for x in b))
-    return num / (da * db) if da and db else 0.0
+def _normalize_vec(v: list[float]) -> list[float]:
+    norm = math.sqrt(sum(x * x for x in v))
+    return [x / norm for x in v] if norm else [0.0] * len(v)
 
 
 def _embed_all(provider: LLMProvider, texts: list[str], chunk: int = 128) -> list[list[float]]:
@@ -105,6 +105,63 @@ def _embed_all(provider: LLMProvider, texts: list[str], chunk: int = 128) -> lis
             )
         out.extend(part)
     return out
+
+
+def _build_similarity(
+    eval_texts: list[str],
+    cal_texts: list[str],
+    *,
+    backend: Backend,
+    threshold: float,
+    provider: LLMProvider | None,
+) -> Callable[[int, int, bool], float]:
+    if backend == "embedding":
+        if provider is None:
+            raise ValueError(
+                "dedup_backend='embedding' requires a provider. Set data.embedding_provider "
+                "in your sweep YAML (an openai-compat endpoint with an embedding model), or "
+                "switch data.dedup_backend to 'fuzzy'."
+            )
+        eval_vecs = [_normalize_vec(v) for v in _embed_all(provider, eval_texts)]
+        cal_vecs = [_normalize_vec(v) for v in _embed_all(provider, cal_texts)]
+        dims = {len(v) for v in (*eval_vecs, *cal_vecs)}
+        if len(dims) > 1:
+            raise ValueError(
+                f"embedding provider {provider.name!r} returned inconsistent vector dimensions: "
+                f"{sorted(dims)}"
+            )
+
+        def _emb_sim(i: int, j: int, against_cal: bool) -> float:
+            other = cal_vecs[j] if against_cal else eval_vecs[j]
+            dot = sum(map(operator.mul, eval_vecs[i], other))
+            # Pre-normalization can round identical unit vectors to 1.0 +/- 1e-16;
+            # snap near-1.0 so threshold=1.0 catches exact duplicates reliably.
+            return 1.0 if abs(dot - 1.0) <= 1e-12 else dot
+
+        return _emb_sim
+
+    cutoff = threshold * 100.0
+
+    def _fuzzy_sim(i: int, j: int, against_cal: bool) -> float:
+        other = cal_texts[j] if against_cal else eval_texts[j]
+        return fuzz.token_set_ratio(eval_texts[i], other, score_cutoff=cutoff) / 100.0
+
+    return _fuzzy_sim
+
+
+def _first_collision(
+    i: int,
+    candidates: range | list[int],
+    similarity: Callable[[int, int, bool], float],
+    threshold: float,
+    *,
+    against_cal: bool,
+) -> tuple[int, float] | None:
+    for j in candidates:
+        sim = similarity(i, j, against_cal)
+        if sim >= threshold:
+            return j, sim
+    return None
 
 
 def filter_near_duplicates(
@@ -133,39 +190,16 @@ def filter_near_duplicates(
 
     eval_texts = [_record_text(r, domain_schema_json) for r in eval_records]
     cal_texts = [_record_text(r, domain_schema_json) for r in calibration_records]
-
-    if backend == "embedding":
-        if provider is None:
-            raise ValueError(
-                "dedup_backend='embedding' requires a provider. Set data.embedding_provider "
-                "in your sweep YAML (an openai-compat endpoint with an embedding model), or "
-                "switch data.dedup_backend to 'fuzzy'."
-            )
-        eval_vecs = _embed_all(provider, eval_texts)
-        cal_vecs = _embed_all(provider, cal_texts)
-
-        def similarity(i: int, j: int, against_cal: bool) -> float:
-            other = cal_vecs[j] if against_cal else eval_vecs[j]
-            return _cosine(eval_vecs[i], other)
-
-    else:
-        cutoff = threshold * 100.0
-
-        def similarity(i: int, j: int, against_cal: bool) -> float:
-            other = cal_texts[j] if against_cal else eval_texts[j]
-            return fuzz.token_set_ratio(eval_texts[i], other, score_cutoff=cutoff) / 100.0
+    similarity = _build_similarity(
+        eval_texts, cal_texts, backend=backend, threshold=threshold, provider=provider
+    )
 
     dropped: list[DroppedItem] = []
 
     # Phase 1: within-eval, first occurrence wins.
     kept_idx: list[int] = []
     for i in range(len(eval_records)):
-        hit: tuple[int, float] | None = None
-        for j in kept_idx:
-            sim = similarity(i, j, against_cal=False)
-            if sim >= threshold:
-                hit = (j, sim)
-                break
+        hit = _first_collision(i, kept_idx, similarity, threshold, against_cal=False)
         if hit is None:
             kept_idx.append(i)
         else:
@@ -180,13 +214,9 @@ def filter_near_duplicates(
 
     # Phase 2: leakage against ANY calibration item.
     final_idx: list[int] = []
+    cal_range = range(len(calibration_records))
     for i in kept_idx:
-        leak: tuple[int, float] | None = None
-        for j in range(len(calibration_records)):
-            sim = similarity(i, j, against_cal=True)
-            if sim >= threshold:
-                leak = (j, sim)
-                break
+        leak = _first_collision(i, cal_range, similarity, threshold, against_cal=True)
         if leak is None:
             final_idx.append(i)
         else:

@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from reaplab.core.config import SweepSpec
 from reaplab.core.paths import Workspace
+from reaplab.core.paths import free_disk_bytes as _free_bytes
 from reaplab.core.records import ArtifactManifest
 from reaplab.orchestrate.scoring import GateResult
 
@@ -44,18 +45,6 @@ def _fs_safe(name: str) -> str:
     the rest to '-'. Never returns an empty string."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.")
     return cleaned or "model"
-
-
-def _free_bytes(path: Path) -> int:
-    """Free bytes on the volume that will hold ``path`` (walks up to the
-    nearest existing ancestor first, since the destination may not exist yet)."""
-    probe = path
-    while not probe.exists():
-        parent = probe.parent
-        if parent == probe:
-            break
-        probe = parent
-    return shutil.disk_usage(probe).free
 
 
 def split_command(command: str, windows: bool | None = None) -> list[str]:
@@ -300,6 +289,7 @@ def promote_winner(
                     encoding="utf-8",
                     errors="replace",
                     timeout=_SMOKE_TIMEOUT_S,
+                    check=False,
                 )
             except FileNotFoundError:
                 smoke_ok = False

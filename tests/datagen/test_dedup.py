@@ -198,3 +198,62 @@ def test_embedding_length_mismatch_raises():
             backend="embedding",
             provider=_ShortEmbed(ProviderCfg(kind="mock")),
         )
+
+
+def test_embedding_handles_zero_vectors_and_rejects_mismatched_dimensions():
+    class _ZeroEmbed(LLMProvider):
+        name = "zero-embed"
+
+        def complete(self, prompt, **kw):
+            return LLMResponse(text="")
+
+        def embed(self, texts):
+            return [[0.0, 0.0, 0.0] for _ in texts]
+
+    kept, report = filter_near_duplicates(
+        [_ev("ev-1", DISTINCT[0]), _ev("ev-2", DISTINCT[1])],
+        [],
+        backend="embedding",
+        provider=_ZeroEmbed(ProviderCfg(kind="mock")),
+    )
+    assert len(kept) == 2 and report.dropped == []
+
+    class _MixedDims(LLMProvider):
+        name = "mixed-dims"
+
+        def complete(self, prompt, **kw):
+            return LLMResponse(text="")
+
+        def embed(self, texts):
+            return [[1.0, 0.0], [1.0, 0.0, 0.0]][: len(texts)]
+
+    with pytest.raises(ValueError, match="inconsistent vector dimensions"):
+        filter_near_duplicates(
+            [_ev("ev-1", DISTINCT[0]), _ev("ev-2", DISTINCT[1])],
+            [],
+            backend="embedding",
+            provider=_MixedDims(ProviderCfg(kind="mock")),
+        )
+
+
+def test_embedding_threshold_one_catches_identical_non_unit_vectors():
+    class _FixedEmbed(LLMProvider):
+        name = "fixed-embed"
+
+        def complete(self, prompt, **kw):
+            return LLMResponse(text="")
+
+        def embed(self, texts):
+            # Norm of [0.1, 0.2, 0.3] produces 0.9999999999999999 dot product without tolerance
+            return [[0.1, 0.2, 0.3] for _ in texts]
+
+    kept, report = filter_near_duplicates(
+        [_ev("ev-1", DISTINCT[0]), _ev("ev-2", DISTINCT[1])],
+        [],
+        threshold=1.0,
+        backend="embedding",
+        provider=_FixedEmbed(ProviderCfg(kind="mock")),
+    )
+    assert [r.id for r in kept] == ["ev-1"]
+    assert len(report.dropped) == 1
+    assert report.dropped[0].similarity == 1.0

@@ -3,7 +3,7 @@
 ### Make a big AI model small enough to run on your own computer — and prove it's still good at *your* job before you trust it.
 
 [![tests](https://github.com/RealDealCPA-VR/auto-reap/actions/workflows/tests.yml/badge.svg)](https://github.com/RealDealCPA-VR/auto-reap/actions/workflows/tests.yml)
-![tests: 617](https://img.shields.io/badge/tests-617%20passing-0ca30c)
+![tests: 626](https://img.shields.io/badge/tests-626%20passing-0ca30c)
 ![python](https://img.shields.io/badge/python-3.11%2B-2a78d6)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-52514e)
 ![license](https://img.shields.io/badge/license-MIT-52514e)

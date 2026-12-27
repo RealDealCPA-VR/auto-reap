@@ -3,6 +3,8 @@ wizard all speak this interface; swapping providers is a config change, not a co
 
 from __future__ import annotations
 
+import json
+import re
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -58,9 +60,6 @@ def extract_json(text: str) -> Any:
     ``json.JSONDecoder.raw_decode`` so bracketed prose like ``[note]`` or
     ``{placeholder}`` before the real payload is skipped instead of aborting.
     """
-    import json
-    import re
-
     s = text.strip()
     if not s:
         raise ValueError(f"no JSON found in provider response: {text[:200]!r}")

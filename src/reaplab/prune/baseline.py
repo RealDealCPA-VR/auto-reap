@@ -43,7 +43,7 @@ from reaplab.prune.runner import (
 from reaplab.prune.stages import baseline_artifact_id, convert_stage
 
 
-def _user_baseline_quant(spec: SweepSpec) -> tuple[str, bool]:
+def user_baseline_quant(spec: SweepSpec) -> tuple[str, bool]:
     """(quant, detected_from_filename) for a user-provided baseline GGUF.
 
     Detection is by filename (``...-Q4_K_M.gguf``); when undetectable we assume the
@@ -72,7 +72,7 @@ def expected_baseline_ids(spec: SweepSpec) -> list[str]:
     if not spec.include_baseline:
         return []
     if spec.baseline_gguf:
-        quant, _ = _user_baseline_quant(spec)
+        quant, _ = user_baseline_quant(spec)
         return [baseline_artifact_id(quant)]
     return [baseline_artifact_id(q) for q in validated_quants(spec)]
 
@@ -185,7 +185,7 @@ def _register_user_baseline(
             "Fix the path in the sweep YAML, or remove baseline_gguf to have "
             "reap-lab convert the baseline itself."
         )
-    quant, detected = _user_baseline_quant(spec)
+    quant, detected = user_baseline_quant(spec)
     uncovered = [q for q in quants if q != quant]
     if uncovered:
         how = (

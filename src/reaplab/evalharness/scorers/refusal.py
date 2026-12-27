@@ -139,7 +139,7 @@ _CLAUSE_BREAK = re.compile(
 
 def _collapse(text: str) -> str:
     """Casefold, collapse whitespace, normalize curly apostrophes (models emit them)."""
-    return " ".join(text.split()).casefold().replace("’", "'").replace("‘", "'")
+    return " ".join(text.split()).casefold().replace("\u2019", "'").replace("\u2018", "'")
 
 
 def _clause_end(collapsed: str, start: int) -> int:

@@ -23,7 +23,7 @@ import jsonschema
 from reaplab.core.config import DomainPack, DomainSpec
 from reaplab.core.hashing import canonical_json
 from reaplab.core.providers import LLMProvider, ProviderError, extract_json
-from reaplab.core.records import TaskType
+from reaplab.core.records import TaskType, tool_name
 
 log = logging.getLogger("reaplab.datagen")
 
@@ -59,7 +59,7 @@ def _task_block(spec: DomainSpec, split: str) -> str:
             "The prompt must contain a document from which that exact gold object can be extracted."
         )
     if tt == TaskType.TOOL_CALL:
-        names = [t.get("function", {}).get("name", "?") for t in (spec.tools or [])]
+        names = [tool_name(t) or "?" for t in (spec.tools or [])]
         return (
             f'Also include "expected_tool": one of {names}. The prompt must describe a task '
             "whose correct first action is calling that tool. Available tools (OpenAI format):\n"
@@ -97,6 +97,51 @@ def _batch_prompt(spec: DomainSpec, pack: DomainPack, split: str, want: int, bat
     )
 
 
+_DEFAULT_RUBRIC = (
+    "Score 0 to 1. Reward: directly and correctly addressing the request with a "
+    "professional tone. Penalize: fabricated facts, ignored constraints, padding."
+)
+
+
+def _coerce_task_fields(entry: dict[str, Any], spec: DomainSpec) -> dict[str, Any] | None:
+    """Validate task-type-specific fields for an eval entry; None when malformed."""
+    tt = spec.task_type
+    if tt == TaskType.EXACT:
+        gold = entry.get("gold")
+        if isinstance(gold, (int, float)):
+            gold = str(gold)
+        if not isinstance(gold, str) or not gold.strip():
+            return None
+        return {"gold": gold.strip()}
+    if tt == TaskType.JSON_SCHEMA:
+        gold = entry.get("gold")
+        if isinstance(gold, str):
+            try:
+                gold = json.loads(gold)
+            except json.JSONDecodeError:
+                return None
+        if not isinstance(gold, (dict, list)):
+            return None
+        try:
+            jsonschema.validate(gold, spec.json_schema or {})
+        except jsonschema.ValidationError:
+            return None
+        return {"gold": canonical_json(gold), "json_schema": spec.json_schema}
+    if tt == TaskType.TOOL_CALL:
+        names = [n for t in (spec.tools or []) if (n := tool_name(t))]
+        expected = entry.get("expected_tool")
+        if expected not in names:
+            if len(names) != 1:
+                return None
+            expected = names[0]
+        return {"expected_tool": expected, "tools": spec.tools}
+    if tt == TaskType.OPEN_ENDED:
+        rubric = entry.get("rubric")
+        text = rubric.strip() if isinstance(rubric, str) and rubric.strip() else _DEFAULT_RUBRIC
+        return {"rubric": text}
+    return {}  # refusal suites need nothing beyond the prompt
+
+
 def _coerce_entry(entry: Any, spec: DomainSpec, split: str) -> dict[str, Any] | None:
     """Validate one array element into record fields; None (skip) when malformed."""
     if not isinstance(entry, dict):
@@ -112,55 +157,10 @@ def _coerce_entry(entry: Any, spec: DomainSpec, split: str) -> dict[str, Any] | 
     item: dict[str, Any] = {"prompt": prompt.strip(), "tags": tags, "difficulty": difficulty}
     if split == "calibration":
         return item
-
-    tt = spec.task_type
-    if tt == TaskType.EXACT:
-        gold = entry.get("gold")
-        if isinstance(gold, (int, float)):
-            gold = str(gold)
-        if not isinstance(gold, str) or not gold.strip():
-            return None
-        item["gold"] = gold.strip()
-    elif tt == TaskType.JSON_SCHEMA:
-        gold = entry.get("gold")
-        if isinstance(gold, str):
-            try:
-                gold = json.loads(gold)
-            except json.JSONDecodeError:
-                return None
-        if not isinstance(gold, (dict, list)):
-            return None
-        try:
-            jsonschema.validate(gold, spec.json_schema or {})
-        except jsonschema.ValidationError:
-            return None
-        item["gold"] = canonical_json(gold)
-        item["json_schema"] = spec.json_schema
-    elif tt == TaskType.TOOL_CALL:
-        names = [
-            n
-            for t in (spec.tools or [])
-            if isinstance(t, dict)
-            and isinstance((n := (t.get("function") or {}).get("name")), str)
-            and n
-        ]
-        expected = entry.get("expected_tool")
-        if expected not in names:
-            if len(names) == 1:
-                expected = names[0]
-            else:
-                return None
-        item["expected_tool"] = expected
-        item["tools"] = spec.tools
-    elif tt == TaskType.OPEN_ENDED:
-        rubric = entry.get("rubric")
-        if not isinstance(rubric, str) or not rubric.strip():
-            rubric = (
-                "Score 0 to 1. Reward: directly and correctly addressing the request with a "
-                "professional tone. Penalize: fabricated facts, ignored constraints, padding."
-            )
-        item["rubric"] = rubric.strip()
-    # refusal suites need nothing beyond the prompt
+    extra = _coerce_task_fields(entry, spec)
+    if extra is None:
+        return None
+    item.update(extra)
     return item
 
 
@@ -226,19 +226,9 @@ def generate_domain_via_provider(
                 any_response = True
                 got = _parse_batch(resp.text, spec, split)
                 break
-            except ProviderError as e:
-                last_provider_error = e
-                if attempt == 1:
-                    log.warning(
-                        "datagen %s/%s batch %d failed (%s); retrying once",
-                        split, spec.name, batch_idx, e,
-                    )
-                else:
-                    log.warning(
-                        "datagen %s/%s batch %d failed twice; skipping this batch: %s",
-                        split, spec.name, batch_idx, e,
-                    )
-            except ValueError as e:
+            except (ProviderError, ValueError) as e:
+                if isinstance(e, ProviderError):
+                    last_provider_error = e
                 if attempt == 1:
                     log.warning(
                         "datagen %s/%s batch %d failed (%s); retrying once",

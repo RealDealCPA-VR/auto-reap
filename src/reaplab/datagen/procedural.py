@@ -27,7 +27,7 @@ from typing import Any
 
 from reaplab.core.config import DomainPack, DomainSpec
 from reaplab.core.hashing import canonical_json
-from reaplab.core.records import TaskType
+from reaplab.core.records import TaskType, tool_description, tool_name
 
 # ----------------------------------------------------------------------------
 # Shared pools
@@ -175,6 +175,55 @@ def _string_for(prop: str, rng: Random) -> str:
     return f"{rng.choice(_WORDS)} {rng.choice(_WORDS)} {rng.randint(100, 999)}"
 
 
+def _schema_number(schema: dict[str, Any], rng: Random) -> float:
+    lo = schema.get("minimum", -50_000.0)
+    hi = schema.get("maximum", 250_000.0)
+    if "exclusiveMinimum" in schema:
+        lo = max(lo, float(schema["exclusiveMinimum"]) + 0.01)
+    if "exclusiveMaximum" in schema:
+        hi = min(hi, float(schema["exclusiveMaximum"]) - 0.01)
+    if lo > hi:
+        hi = lo
+    return round(rng.uniform(float(lo), float(hi)), 2)
+
+
+def _schema_integer(schema: dict[str, Any], rng: Random) -> int:
+    lo_i = int(schema.get("minimum", 0))
+    hi_i = int(schema.get("maximum", max(5000, lo_i)))
+    if "exclusiveMinimum" in schema:
+        lo_i = max(lo_i, int(schema["exclusiveMinimum"]) + 1)
+    if "exclusiveMaximum" in schema:
+        hi_i = min(hi_i, int(schema["exclusiveMaximum"]) - 1)
+    if lo_i > hi_i:
+        hi_i = lo_i
+    return rng.randint(lo_i, hi_i)
+
+
+def _schema_string(schema: dict[str, Any], prop: str, rng: Random) -> str:
+    val = _string_for(prop, rng)
+    min_len = schema.get("minLength")
+    max_len = schema.get("maxLength")
+    if isinstance(min_len, int) and len(val) < min_len:
+        val = val + ("x" * (min_len - len(val)))
+    if isinstance(max_len, int) and len(val) > max_len:
+        val = val[:max_len]
+    return val
+
+
+def _schema_object(schema: dict[str, Any], rng: Random, depth: int) -> dict[str, Any]:
+    props: dict[str, Any] = schema.get("properties", {})
+    required = list(schema.get("required", props.keys()))
+    keys = list(props.keys()) or required
+    out: dict[str, Any] = {}
+    for key in keys:
+        if key in required or rng.random() < 0.5:
+            out[key] = _instance_from_schema(props.get(key, {}), rng, prop=key, depth=depth + 1)
+    for key in required:  # required keys always present even if undeclared
+        if key not in out:
+            out[key] = _string_for(key, rng)
+    return out
+
+
 def _instance_from_schema(schema: dict[str, Any], rng: Random, prop: str = "", depth: int = 0) -> Any:
     """Synthesize an instance that validates against a (simple) JSON schema:
     object/array/string/number/integer/boolean/null/enum/const + basic bounds.
@@ -183,7 +232,7 @@ def _instance_from_schema(schema: dict[str, Any], rng: Random, prop: str = "", d
         return _string_for(prop, rng)
     if "const" in schema:
         return schema["const"]
-    if "enum" in schema and schema["enum"]:
+    if schema.get("enum"):
         return rng.choice(list(schema["enum"]))
     stype = schema.get("type", "string")
     if isinstance(stype, list):
@@ -192,17 +241,7 @@ def _instance_from_schema(schema: dict[str, Any], rng: Random, prop: str = "", d
     if stype == "null":
         return None
     if stype == "object":
-        props: dict[str, Any] = schema.get("properties", {})
-        required = list(schema.get("required", props.keys()))
-        keys = list(props.keys()) or required
-        out: dict[str, Any] = {}
-        for key in keys:
-            if key in required or rng.random() < 0.5:
-                out[key] = _instance_from_schema(props.get(key, {}), rng, prop=key, depth=depth + 1)
-        for key in required:  # required keys always present even if undeclared
-            if key not in out:
-                out[key] = _string_for(key, rng)
-        return out
+        return _schema_object(schema, rng, depth)
     if stype == "array":
         item_schema = schema.get("items", {"type": "string"})
         min_items = int(schema.get("minItems", 2))
@@ -212,35 +251,12 @@ def _instance_from_schema(schema: dict[str, Any], rng: Random, prop: str = "", d
         n = rng.randint(lo, min(hi, lo + 2))
         return [_instance_from_schema(item_schema, rng, prop=prop, depth=depth + 1) for _ in range(n)]
     if stype == "number":
-        lo = schema.get("minimum", -50_000.0)
-        hi = schema.get("maximum", 250_000.0)
-        if "exclusiveMinimum" in schema:
-            lo = max(lo, float(schema["exclusiveMinimum"]) + 0.01)
-        if "exclusiveMaximum" in schema:
-            hi = min(hi, float(schema["exclusiveMaximum"]) - 0.01)
-        if lo > hi:
-            hi = lo
-        return round(rng.uniform(float(lo), float(hi)), 2)
+        return _schema_number(schema, rng)
     if stype == "integer":
-        lo_i = int(schema.get("minimum", 0))
-        hi_i = int(schema.get("maximum", max(5000, lo_i)))
-        if "exclusiveMinimum" in schema:
-            lo_i = max(lo_i, int(schema["exclusiveMinimum"]) + 1)
-        if "exclusiveMaximum" in schema:
-            hi_i = min(hi_i, int(schema["exclusiveMaximum"]) - 1)
-        if lo_i > hi_i:
-            hi_i = lo_i
-        return rng.randint(lo_i, hi_i)
+        return _schema_integer(schema, rng)
     if stype == "boolean":
         return rng.random() < 0.5
-    val = _string_for(prop, rng)
-    min_len = schema.get("minLength")
-    max_len = schema.get("maxLength")
-    if isinstance(min_len, int) and len(val) < min_len:
-        val = val + ("x" * (min_len - len(val)))
-    if isinstance(max_len, int) and len(val) > max_len:
-        val = val[:max_len]
-    return val
+    return _schema_string(schema, prop, rng)
 
 
 def _render_instance(value: Any, indent: int = 0) -> str:
@@ -316,9 +332,8 @@ def _tool_call_item(rng: Random, spec: DomainSpec) -> dict[str, Any]:
     # which also keeps shared boilerplate out of the near-dup comparison.
     assert spec.tools, "planning validates tool_call domains carry tools"
     tool = rng.choice(spec.tools)
-    fn = tool.get("function", {})
-    name = fn.get("name", "tool")
-    desc: str = fn.get("description", "perform the task")
+    name = tool_name(tool) or "tool"
+    desc = tool_description(tool) or "perform the task"
     action = desc[:1].lower() + desc[1:].rstrip(".") if desc else "perform the task"
     task = (
         f"For {_company(rng)}, the team needs to {action} "

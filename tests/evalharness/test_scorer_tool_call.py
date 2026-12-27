@@ -204,3 +204,42 @@ def test_text_fallback_handles_string_arguments_and_openai_envelope(make_record,
     score, passed, detail = scorer.score(item, rresp(openai_text))
     assert (score, passed) == (1.0, True)
     assert detail["schema_valid"] is True
+
+
+def test_synth_args_respects_narrow_exclusive_bounds_and_depth_guard():
+    import jsonschema
+
+    schema = {
+        "type": "object",
+        "required": ["prob", "tiny_int", "empty_list", "fixed"],
+        "properties": {
+            "prob": {"type": "number", "minimum": 0.0, "exclusiveMaximum": 0.5},
+            "tiny_int": {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 2},
+            "empty_list": {"type": "array", "items": {"type": "string"}, "maxItems": 0},
+            "fixed": {"const": "exact-val"},
+        },
+    }
+    args = synth_args(schema)
+    jsonschema.validate(args, schema)
+    assert 0.0 <= args["prob"] < 0.5
+    assert args["tiny_int"] == 1
+    assert args["empty_list"] == []
+    assert args["fixed"] == "exact-val"
+
+    # Self-referential / cyclic schema terminates cleanly via depth guard instead of RecursionError
+    cyclic: dict = {"type": "object", "required": ["child"]}
+    cyclic["properties"] = {"child": cyclic}
+    assert isinstance(synth_args(cyclic), dict)
+
+    # Large finite float bounds must not overflow to inf
+    big_float = {"type": "number", "minimum": 1e308, "maximum": 1.5e308}
+    val = synth_args(big_float)
+    jsonschema.validate(val, big_float)
+    assert 1e308 <= val <= 1.5e308
+
+    # Deep non-cyclic leaf still synthesizes its declared primitive type
+    deep: dict = {"const": 42}
+    for _ in range(8):
+        deep = {"type": "object", "required": ["x"], "properties": {"x": deep}}
+    res = synth_args(deep)
+    jsonschema.validate(res, deep)

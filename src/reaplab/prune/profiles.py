@@ -295,7 +295,7 @@ class MockProfile(ExecutionProfile):
     def run_prune(self, spec: SweepSpec, retention: float, dataset_dir: Path, out_dir: Path) -> Path:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        num_experts = max(1, int(round(self.base_experts * retention)))
+        num_experts = max(1, round(self.base_experts * retention))
         config = {
             "model_type": "qwen3_moe",
             "num_experts": num_experts,
@@ -668,6 +668,7 @@ class RemoteProfile(ExecutionProfile):
                 errors="replace",
                 timeout=timeout,
                 input=stdin_text,
+                check=False,
             )
         except FileNotFoundError as e:
             raise PrerequisiteError(

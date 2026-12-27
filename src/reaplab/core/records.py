@@ -117,3 +117,42 @@ class ArtifactManifest(BaseModel):
     versions: dict[str, str] = Field(default_factory=dict)  # library/tool versions
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     schema_version: str = SCHEMA_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Tool-definition accessors (accept both OpenAI {"function": {...}} and flat dicts)
+# ---------------------------------------------------------------------------
+
+
+def _tool_body(tool: Any) -> dict[str, Any] | None:
+    if not isinstance(tool, dict):
+        return None
+    fn = tool.get("function")
+    return fn if isinstance(fn, dict) else tool
+
+
+def tool_name(tool: Any) -> str | None:
+    """Name of one tool definition; accepts OpenAI ``{"type","function":{...}}`` or flat dicts."""
+    body = _tool_body(tool)
+    if body is None:
+        return None
+    name = body.get("name")
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def tool_parameters(tool: Any) -> dict[str, Any]:
+    """JSON schema of one tool's arguments (empty object schema when unspecified)."""
+    body = _tool_body(tool)
+    if body is None:
+        return {"type": "object"}
+    params = body.get("parameters") or body.get("input_schema")
+    return params if isinstance(params, dict) else {"type": "object"}
+
+
+def tool_description(tool: Any) -> str:
+    """Description string of one tool definition (OpenAI nested or flat dict)."""
+    body = _tool_body(tool)
+    if body is None:
+        return ""
+    desc = body.get("description")
+    return desc if isinstance(desc, str) else ""

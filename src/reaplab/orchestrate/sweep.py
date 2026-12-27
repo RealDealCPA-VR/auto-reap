@@ -32,6 +32,7 @@ Rendered as "stage:key" in reports, e.g. "prune:r0.5", "sweep:r0.5".
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,7 @@ from reaplab.orchestrate.scoring import (
     GateResult,
     domain_regressions,
     evaluate_gates,
+    perf_metric,
     quality_retention,
     select_winner,
     weighted_score,
@@ -59,11 +61,13 @@ BuildFn = Callable[..., list[ArtifactManifest]]
 EvaluateFn = Callable[..., dict[str, Any]]
 
 
-def _component_state(spec: SweepSpec, workspace: Workspace) -> StateDB:
+def _component_state(
+    spec: SweepSpec, workspace: Workspace, config_hash: str | None = None
+) -> StateDB:
     """Short-lived StateDB connection for component calls. Components record their own
     fine-grained stage progress; run_sweep's connection tracks the stages it owns. Both
     write small committed transactions, so the concurrent SQLite connections are safe."""
-    return StateDB(workspace.state_db(spec.config_hash()))
+    return StateDB(workspace.state_db(config_hash or spec.config_hash()))
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
@@ -100,7 +104,7 @@ def _default_datagen() -> DatagenFn:
     return _adapter
 
 
-def _default_build_baseline() -> BuildFn:
+def _default_build_baseline(config_hash: str | None = None) -> BuildFn:
     try:
         from reaplab.prune import build_baseline  # noqa: PLC0415
     except ImportError as e:
@@ -112,13 +116,13 @@ def _default_build_baseline() -> BuildFn:
     def _adapter(
         spec: SweepSpec, workspace: Workspace, *, resume: bool = True
     ) -> list[ArtifactManifest]:
-        with _component_state(spec, workspace) as state:
+        with _component_state(spec, workspace, config_hash) as state:
             return build_baseline(spec, workspace, state, resume=resume)
 
     return _adapter
 
 
-def _default_build_artifacts() -> BuildFn:
+def _default_build_artifacts(config_hash: str | None = None) -> BuildFn:
     try:
         from reaplab.prune import build_artifacts  # noqa: PLC0415
     except ImportError as e:
@@ -135,7 +139,7 @@ def _default_build_artifacts() -> BuildFn:
         *,
         resume: bool = True,
     ) -> list[ArtifactManifest]:
-        with _component_state(spec, workspace) as state:
+        with _component_state(spec, workspace, config_hash) as state:
             return build_artifacts(
                 spec, retention, calibration_path, workspace, state, resume=resume
             )
@@ -165,7 +169,7 @@ def _load_eval_records(eval_path: str) -> list:
 _load_eval_records._cache = {}  # type: ignore[attr-defined]
 
 
-def _default_evaluate() -> EvaluateFn:
+def _default_evaluate(config_hash: str | None = None) -> EvaluateFn:
     try:
         from reaplab.evalharness import evaluate_artifact  # noqa: PLC0415
     except ImportError as e:
@@ -184,7 +188,7 @@ def _default_evaluate() -> EvaluateFn:
         resume: bool = True,
     ) -> dict[str, Any]:
         records = _load_eval_records(str(eval_path))
-        with _component_state(spec, workspace) as state:
+        with _component_state(spec, workspace, config_hash) as state:
             return evaluate_artifact(
                 spec, manifest, records, workspace, state,
                 baseline_responses=baseline_responses,
@@ -242,20 +246,7 @@ def _validate_quants(spec: SweepSpec) -> None:
 def _perf_field(summary: dict[str, Any], context: int, field_name: str) -> float | None:
     """Read one PerfMetrics field at the given context; falls back to the
     largest measured context so report rows stay informative on partial data."""
-    raw = summary.get("perf") or {}
-    perf: dict[str, dict[str, Any]] = {}
-    for key, value in raw.items():
-        if hasattr(value, "model_dump"):
-            value = value.model_dump()
-        perf[str(key)] = dict(value)
-    entry = perf.get(str(context))
-    if entry is not None and entry.get(field_name) is not None:
-        return float(entry[field_name])
-    for key in sorted(perf, key=lambda s: int(s) if s.isdigit() else -1, reverse=True):
-        value = perf[key].get(field_name)
-        if value is not None:
-            return float(value)
-    return None
+    return perf_metric(summary.get("perf"), context, field_name)
 
 
 def _vram_gb(summary: dict[str, Any], context: int) -> float | None:
@@ -281,8 +272,6 @@ def _manifest_from_state(state: StateDB, artifact_id: str) -> ArtifactManifest:
     """
     manifest = state.meta("convert", artifact_id)["manifest"]
     if isinstance(manifest, str):
-        import json  # noqa: PLC0415
-
         manifest = json.loads(Path(manifest).read_text(encoding="utf-8"))
     return ArtifactManifest.model_validate(manifest)
 
@@ -489,13 +478,33 @@ def load_sweep_snapshot(spec: SweepSpec, pack: DomainPack, state: StateDB) -> Sw
     return snapshot
 
 
-def _no_results_error(spec: SweepSpec, config_hash: str, workspace: Workspace) -> RuntimeError:
+def _no_results_error(config_hash: str, workspace: Workspace) -> RuntimeError:
     return RuntimeError(
         f"Nothing has been evaluated yet for config {config_hash} (state: "
         f"{workspace.state_db(config_hash)}). Run `uv run reap-lab sweep <your-sweep.yaml>` "
         "first — it builds and scores the grid; `report` and `promote` only re-read what "
         "the sweep already finished."
     )
+
+
+def _render_snapshot_report(
+    spec: SweepSpec,
+    config_hash: str,
+    pack: DomainPack,
+    snapshot: SweepSnapshot,
+    workspace: Workspace,
+) -> Path:
+    md = render_report(
+        spec,
+        config_hash,
+        pack,
+        snapshot.rows,
+        snapshot.winner_id,
+        snapshot.failed_jobs,
+        snapshot.manual_steps,
+        build_seconds=_build_seconds(snapshot.manifests.values()),
+    )
+    return write_report(workspace, config_hash, md)
 
 
 def render_report_from_state(spec: SweepSpec) -> Path:
@@ -508,20 +517,35 @@ def render_report_from_state(spec: SweepSpec) -> Path:
     config_hash = spec.config_hash()
     workspace = Workspace(spec.workspace)
     if not workspace.state_db(config_hash).exists():
-        raise _no_results_error(spec, config_hash, workspace)
+        raise _no_results_error(config_hash, workspace)
     pack = DomainPack.from_yaml(spec.domain_pack)
     with StateDB(workspace.state_db(config_hash)) as state:
         snapshot = load_sweep_snapshot(spec, pack, state)
         if not snapshot.evaluated:
-            raise _no_results_error(spec, config_hash, workspace)
+            raise _no_results_error(config_hash, workspace)
         # Keep status DB metrics (e.g. PASS/FAIL gates) in sync after gate tuning
         _record_metrics(state, snapshot.rows)
-        md = render_report(
-            spec, config_hash, pack, snapshot.rows, snapshot.winner_id,
-            snapshot.failed_jobs, snapshot.manual_steps,
-            build_seconds=_build_seconds(snapshot.manifests.values()),
+        return _render_snapshot_report(spec, config_hash, pack, snapshot, workspace)
+
+
+def _override_rationale(target: str, row: ArtifactRow, winner_id: str | None) -> str:
+    if target == winner_id:
+        return (
+            f"Highest weighted score ({row.weighted:.4f}) among candidates passing all "
+            "blocking gates."
         )
-    return write_report(workspace, config_hash, md)
+    if row.is_baseline:
+        return (
+            f"Operator override: promoted unpruned baseline with --artifact {target} "
+            f"(weighted {row.weighted:.4f}). The gate-selected winner was "
+            f"{winner_id or 'none'}."
+        )
+    verdict = "passes" if row.gates_pass else "FAILS"
+    return (
+        f"Operator override: promoted with --artifact {target} (weighted "
+        f"{row.weighted:.4f}; {verdict} the blocking gates). The gate-selected winner "
+        f"was {winner_id or 'none'}."
+    )
 
 
 def promote_from_state(spec: SweepSpec, artifact_id: str | None = None) -> PromotionResult:
@@ -535,12 +559,12 @@ def promote_from_state(spec: SweepSpec, artifact_id: str | None = None) -> Promo
     config_hash = spec.config_hash()
     workspace = Workspace(spec.workspace)
     if not workspace.state_db(config_hash).exists():
-        raise _no_results_error(spec, config_hash, workspace)
+        raise _no_results_error(config_hash, workspace)
     pack = DomainPack.from_yaml(spec.domain_pack)
     with StateDB(workspace.state_db(config_hash)) as state:
         snapshot = load_sweep_snapshot(spec, pack, state)
         if not snapshot.evaluated:
-            raise _no_results_error(spec, config_hash, workspace)
+            raise _no_results_error(config_hash, workspace)
 
         target = artifact_id or snapshot.winner_id
         if target is None:
@@ -559,31 +583,8 @@ def promote_from_state(spec: SweepSpec, artifact_id: str | None = None) -> Promo
                 "will not move a file it did not build; copy it into LM Studio yourself.)"
             )
 
-        md = render_report(
-            spec, config_hash, pack, snapshot.rows, snapshot.winner_id,
-            snapshot.failed_jobs, snapshot.manual_steps,
-            build_seconds=_build_seconds(snapshot.manifests.values()),
-        )
-        report_path = write_report(workspace, config_hash, md)
+        report_path = _render_snapshot_report(spec, config_hash, pack, snapshot, workspace)
         row = next(r for r in snapshot.rows if r.artifact_id == target)
-        if target == snapshot.winner_id:
-            rationale = (
-                f"Highest weighted score ({row.weighted:.4f}) among candidates passing all "
-                "blocking gates."
-            )
-        elif row.is_baseline:
-            rationale = (
-                f"Operator override: promoted unpruned baseline with --artifact {target} "
-                f"(weighted {row.weighted:.4f}). The gate-selected winner was "
-                f"{snapshot.winner_id or 'none'}."
-            )
-        else:
-            verdict = "passes" if row.gates_pass else "FAILS"
-            rationale = (
-                f"Operator override: promoted with --artifact {target} (weighted "
-                f"{row.weighted:.4f}; {verdict} the blocking gates). The gate-selected winner "
-                f"was {snapshot.winner_id or 'none'}."
-            )
         losers = [
             snapshot.manifests[aid]
             for aid in snapshot.candidate_ids
@@ -595,12 +596,287 @@ def promote_from_state(spec: SweepSpec, artifact_id: str | None = None) -> Promo
             report_path,
             workspace,
             gates=row.gates,
-            rationale=rationale,
+            rationale=_override_rationale(target, row, snapshot.winner_id),
             losers=losers,
         )
         if result.ok:
             state.clear_job("sweep", "promote")
         return result
+
+
+def _ensure_datasets(
+    spec: SweepSpec,
+    workspace: Workspace,
+    state: StateDB,
+    datagen_fn: DatagenFn,
+    *,
+    resume: bool,
+    console: Console,
+) -> tuple[Path, Path]:
+    if resume and state.is_done("datagen", "datasets"):
+        meta = state.meta("datagen", "datasets")
+        cal_path, eval_path = Path(meta["calibration"]), Path(meta["eval"])
+        if cal_path.exists() and eval_path.exists():
+            console.print("datagen: reusing datasets from a previous run")
+            return cal_path, eval_path
+
+    state.mark_running("datagen", "datasets")
+    try:
+        if _accepts_kwarg(datagen_fn, "resume"):
+            cal_path, eval_path = datagen_fn(spec, workspace, resume=resume)
+        else:
+            cal_path, eval_path = datagen_fn(spec, workspace)
+    except Exception as e:
+        state.mark_failed("datagen", "datasets", f"{type(e).__name__}: {e}")
+        raise RuntimeError(
+            f"Dataset generation failed: {e}. Nothing downstream can run without "
+            "datasets. Check the generator provider (`reap-lab doctor`) and re-run — "
+            "completed stages resume automatically."
+        ) from e
+    state.mark_done(
+        "datagen", "datasets",
+        meta={"calibration": str(cal_path), "eval": str(eval_path)},
+    )
+    console.print(f"datagen: calibration={cal_path} eval={eval_path}")
+    return cal_path, eval_path
+
+
+def _run_baseline_stage(
+    spec: SweepSpec,
+    workspace: Workspace,
+    state: StateDB,
+    eval_path: Path,
+    build_baseline_fn: BuildFn,
+    evaluate_fn: EvaluateFn,
+    *,
+    resume: bool,
+    console: Console,
+) -> tuple[list[ArtifactManifest], dict[str, dict[str, Any]], dict[str, str | None]]:
+    baseline_manifests: list[ArtifactManifest] = []
+    baselines: dict[str, dict[str, Any]] = {}
+    baseline_hashes: dict[str, str | None] = {}
+    if not spec.include_baseline:
+        return baseline_manifests, baselines, baseline_hashes
+
+    expected = _expected_baseline_ids(spec)
+    reused_base = (
+        _try_load_manifests(state, expected)
+        if resume and expected and all(state.is_done("convert", aid) for aid in expected)
+        else None
+    )
+    if reused_base is not None:
+        baseline_manifests = reused_base
+        state.clear_job("sweep", "baseline")
+        console.print("baseline: reusing converted baseline artifacts")
+    else:
+        _guard_disk(spec, workspace, state, "baseline", fatal=True)
+        try:
+            # the prune component owns (and writes) the ("convert", <id>) rows
+            if _accepts_kwarg(build_baseline_fn, "resume"):
+                baseline_manifests = build_baseline_fn(spec, workspace, resume=resume)
+            else:
+                baseline_manifests = build_baseline_fn(spec, workspace)
+        except Exception as e:
+            state.mark_failed("sweep", "baseline", f"{type(e).__name__}: {e}")
+            raise RuntimeError(
+                f"Baseline build failed: {e}. Quality-retention gates need the unpruned "
+                "baseline at each quant. Fix the conversion toolchain (`reap-lab doctor`), "
+                "provide `baseline_gguf`, or set `include_baseline: false` in the sweep YAML."
+            ) from e
+        state.clear_job("sweep", "baseline")
+
+    for manifest in baseline_manifests:
+        aid = manifest.artifact_id
+        reused_summary = (
+            _eval_is_reusable(state, aid, manifest, spec, is_baseline=True)
+            if resume
+            else None
+        )
+        if reused_summary is not None:
+            summary = reused_summary
+        else:
+            state.mark_running("eval", aid)
+            try:
+                summary = evaluate_fn(
+                    spec, workspace, manifest, eval_path,
+                    baseline_responses=None, resume=resume,
+                )
+            except Exception as e:
+                state.mark_failed("eval", aid, f"{type(e).__name__}: {e}")
+                console.print(f"baseline eval failed for {aid}: {e} — continuing")
+                continue
+            state.mark_done(
+                "eval",
+                aid,
+                meta={"summary": summary, "artifact_hash": manifest.artifact_hash},
+            )
+        if manifest.quant:
+            qkey = manifest.quant.lower()
+            baselines[qkey] = summary
+            baseline_hashes[qkey] = manifest.artifact_hash
+        console.print(f"baseline: evaluated {aid}")
+
+    return baseline_manifests, baselines, baseline_hashes
+
+
+def _build_retention_artifacts(
+    spec: SweepSpec,
+    workspace: Workspace,
+    state: StateDB,
+    retention: float,
+    cal_path: Path,
+    baselines: dict[str, dict[str, Any]],
+    baseline_hashes: dict[str, str | None],
+    build_artifacts_fn: BuildFn,
+    *,
+    resume: bool,
+    console: Console,
+) -> list[ArtifactManifest] | None:
+    """Reuse or build every quant artifact for one retention point; None if disk-skipped."""
+    rkey = f"r{retention:g}"
+    expected = [f"{rkey}-{q.strip().lower()}" for q in spec.quants]
+    reused_arts = (
+        _try_load_manifests(state, expected)
+        if resume
+        and state.is_done("prune", rkey)
+        and all(state.is_done("convert", aid) for aid in expected)
+        else None
+    )
+    if reused_arts is not None:
+        # If an archived loser's GGUF was moved away AND its eval is no longer
+        # reusable (e.g. judge.version bumped after promote), rebuild it instead
+        # of crashing llama-server on a missing file.
+        needs_missing_file = any(
+            not Path(m.path).exists()
+            and _eval_is_reusable(
+                state,
+                m.artifact_id,
+                m,
+                spec,
+                is_baseline=False,
+                has_baseline_responses=bool(
+                    (baselines.get((m.quant or "").lower()) or {}).get("responses")
+                ),
+                baseline_hash=baseline_hashes.get((m.quant or "").lower()),
+            )
+            is None
+            for m in reused_arts
+        )
+        if needs_missing_file:
+            reused_arts = None
+    if reused_arts is not None:
+        state.clear_job("sweep", rkey)
+        console.print(f"{rkey}: reusing pruned artifacts")
+        return reused_arts
+    if not _guard_disk(spec, workspace, state, rkey):
+        console.print(f"{rkey}: skipped — insufficient disk")
+        return None
+    # the prune component owns (and writes) ("prune", rkey) and
+    # ("convert", <id>) — run_sweep must not clobber those rows
+    if _accepts_kwarg(build_artifacts_fn, "resume"):
+        manifests = build_artifacts_fn(spec, workspace, retention, cal_path, resume=resume)
+    else:
+        manifests = build_artifacts_fn(spec, workspace, retention, cal_path)
+    state.clear_job("sweep", rkey)
+    console.print(f"{rkey}: built {len(manifests)} artifact(s)")
+    return manifests
+
+
+def _evaluate_candidate(
+    spec: SweepSpec,
+    workspace: Workspace,
+    state: StateDB,
+    manifest: ArtifactManifest,
+    eval_path: Path,
+    baselines: dict[str, dict[str, Any]],
+    baseline_hashes: dict[str, str | None],
+    evaluate_fn: EvaluateFn,
+    *,
+    resume: bool,
+    console: Console,
+) -> dict[str, Any] | None:
+    aid = manifest.artifact_id
+    qkey = (manifest.quant or "").lower()
+    base_summary = baselines.get(qkey)
+    base_responses = (base_summary or {}).get("responses")
+    base_hash = baseline_hashes.get(qkey)
+    reused_summary = (
+        _eval_is_reusable(
+            state,
+            aid,
+            manifest,
+            spec,
+            is_baseline=False,
+            has_baseline_responses=bool(base_responses),
+            baseline_hash=base_hash,
+        )
+        if resume
+        else None
+    )
+    if reused_summary is not None:
+        console.print(f"eval: reusing results for {aid}")
+        return reused_summary
+    state.mark_running("eval", aid)
+    try:
+        summary = evaluate_fn(
+            spec, workspace, manifest, eval_path,
+            baseline_responses=base_responses,
+            resume=resume,
+        )
+    except Exception as e:
+        state.mark_failed("eval", aid, f"{type(e).__name__}: {e}")
+        console.print(f"eval failed for {aid}: {e} — continuing")
+        return None
+    state.mark_done(
+        "eval",
+        aid,
+        meta={
+            "summary": summary,
+            "artifact_hash": manifest.artifact_hash,
+            "judge_version": spec.judge.version,
+            "had_baseline": bool(base_responses),
+            "baseline_hash": base_hash,
+        },
+    )
+    console.print(f"eval: scored {aid}")
+    return summary
+
+
+def _promote_sweep_winner(
+    spec: SweepSpec,
+    workspace: Workspace,
+    state: StateDB,
+    winner_id: str | None,
+    rows: list[ArtifactRow],
+    manifests_by_id: dict[str, ArtifactManifest],
+    candidates: list[tuple[ArtifactManifest | None, dict[str, Any]]],
+    report_path: Path,
+    console: Console,
+) -> None:
+    if winner_id is None:
+        console.print("promotion skipped: no candidate passed all blocking gates")
+        return
+    winner_row = next(r for r in rows if r.artifact_id == winner_id)
+    result = promote_winner(
+        spec,
+        manifests_by_id[winner_id],
+        report_path,
+        workspace,
+        gates=winner_row.gates,
+        rationale=(
+            f"Highest weighted score ({winner_row.weighted:.4f}) among candidates "
+            "passing all blocking gates."
+        ),
+        losers=[m for m, _ in candidates if m is not None and m.artifact_id != winner_id],
+    )
+    console.print(result.message)
+    if not result.ok:
+        state.mark_failed("sweep", "promote", result.message)
+        raise RuntimeError(
+            f"Promotion failed at the {result.stage} step: {result.message} "
+            f"The sweep report is at {report_path}."
+        )
+    state.clear_job("sweep", "promote")
 
 
 def run_sweep(
@@ -643,107 +919,21 @@ def run_sweep(
 
     pack = DomainPack.from_yaml(spec.domain_pack)
     datagen_fn = datagen_fn or _default_datagen()
-    build_baseline_fn = build_baseline_fn or _default_build_baseline()
-    build_artifacts_fn = build_artifacts_fn or _default_build_artifacts()
-    evaluate_fn = evaluate_fn or _default_evaluate()
+    build_baseline_fn = build_baseline_fn or _default_build_baseline(config_hash)
+    build_artifacts_fn = build_artifacts_fn or _default_build_artifacts(config_hash)
+    evaluate_fn = evaluate_fn or _default_evaluate(config_hash)
 
     console.print(f"reap-lab sweep {config_hash}: {spec.model_id} "
                   f"(retention {spec.retention} x quants {spec.quants})")
 
-    state = StateDB(workspace.state_db(config_hash))
-    try:
-        # -- datasets ---------------------------------------------------------
-        if resume and state.is_done("datagen", "datasets"):
-            meta = state.meta("datagen", "datasets")
-            cal_path, eval_path = Path(meta["calibration"]), Path(meta["eval"])
-            if cal_path.exists() and eval_path.exists():
-                console.print("datagen: reusing datasets from a previous run")
-            else:
-                cal_path = eval_path = None  # type: ignore[assignment]
-        else:
-            cal_path = eval_path = None  # type: ignore[assignment]
-
-        if cal_path is None or eval_path is None:
-            state.mark_running("datagen", "datasets")
-            try:
-                if _accepts_kwarg(datagen_fn, "resume"):
-                    cal_path, eval_path = datagen_fn(spec, workspace, resume=resume)
-                else:
-                    cal_path, eval_path = datagen_fn(spec, workspace)
-            except Exception as e:
-                state.mark_failed("datagen", "datasets", f"{type(e).__name__}: {e}")
-                raise RuntimeError(
-                    f"Dataset generation failed: {e}. Nothing downstream can run without "
-                    "datasets. Check the generator provider (`reap-lab doctor`) and re-run — "
-                    "completed stages resume automatically."
-                ) from e
-            state.mark_done(
-                "datagen", "datasets",
-                meta={"calibration": str(cal_path), "eval": str(eval_path)},
-            )
-            console.print(f"datagen: calibration={cal_path} eval={eval_path}")
-
-        # -- baseline ----------------------------------------------------------
-        baseline_manifests: list[ArtifactManifest] = []
-        baselines: dict[str, dict[str, Any]] = {}  # quant (lowercase) -> summary
-        baseline_hashes: dict[str, str | None] = {}  # quant (lowercase) -> artifact_hash
-        if spec.include_baseline:
-            expected = _expected_baseline_ids(spec)
-            reused_base = (
-                _try_load_manifests(state, expected)
-                if resume and expected and all(state.is_done("convert", aid) for aid in expected)
-                else None
-            )
-            if reused_base is not None:
-                baseline_manifests = reused_base
-                state.clear_job("sweep", "baseline")
-                console.print("baseline: reusing converted baseline artifacts")
-            else:
-                _guard_disk(spec, workspace, state, "baseline", fatal=True)
-                try:
-                    # the prune component owns (and writes) the ("convert", <id>) rows
-                    if _accepts_kwarg(build_baseline_fn, "resume"):
-                        baseline_manifests = build_baseline_fn(spec, workspace, resume=resume)
-                    else:
-                        baseline_manifests = build_baseline_fn(spec, workspace)
-                except Exception as e:
-                    state.mark_failed("sweep", "baseline", f"{type(e).__name__}: {e}")
-                    raise RuntimeError(
-                        f"Baseline build failed: {e}. Quality-retention gates need the unpruned "
-                        "baseline at each quant. Fix the conversion toolchain (`reap-lab doctor`), "
-                        "provide `baseline_gguf`, or set `include_baseline: false` in the sweep YAML."
-                    ) from e
-                state.clear_job("sweep", "baseline")
-            for manifest in baseline_manifests:
-                aid = manifest.artifact_id
-                reused_summary = (
-                    _eval_is_reusable(state, aid, manifest, spec, is_baseline=True)
-                    if resume
-                    else None
-                )
-                if reused_summary is not None:
-                    summary = reused_summary
-                else:
-                    state.mark_running("eval", aid)
-                    try:
-                        summary = evaluate_fn(
-                            spec, workspace, manifest, eval_path,
-                            baseline_responses=None, resume=resume,
-                        )
-                    except Exception as e:
-                        state.mark_failed("eval", aid, f"{type(e).__name__}: {e}")
-                        console.print(f"baseline eval failed for {aid}: {e} — continuing")
-                        continue
-                    state.mark_done(
-                        "eval",
-                        aid,
-                        meta={"summary": summary, "artifact_hash": manifest.artifact_hash},
-                    )
-                if manifest.quant:
-                    qkey = manifest.quant.lower()
-                    baselines[qkey] = summary
-                    baseline_hashes[qkey] = manifest.artifact_hash
-                console.print(f"baseline: evaluated {aid}")
+    with StateDB(workspace.state_db(config_hash)) as state:
+        cal_path, eval_path = _ensure_datasets(
+            spec, workspace, state, datagen_fn, resume=resume, console=console
+        )
+        baseline_manifests, baselines, baseline_hashes = _run_baseline_stage(
+            spec, workspace, state, eval_path, build_baseline_fn, evaluate_fn,
+            resume=resume, console=console,
+        )
 
         # -- retention grid ------------------------------------------------------
         candidates: list[tuple[ArtifactManifest | None, dict[str, Any]]] = []
@@ -753,55 +943,11 @@ def run_sweep(
         manual_steps: list[dict[str, Any]] = []
         for retention in spec.retention:
             rkey = f"r{retention:g}"
-            expected = [f"{rkey}-{q.strip().lower()}" for q in spec.quants]
             try:
-                reused_arts = (
-                    _try_load_manifests(state, expected)
-                    if resume
-                    and state.is_done("prune", rkey)
-                    and all(state.is_done("convert", aid) for aid in expected)
-                    else None
+                manifests = _build_retention_artifacts(
+                    spec, workspace, state, retention, cal_path, baselines,
+                    baseline_hashes, build_artifacts_fn, resume=resume, console=console,
                 )
-                if reused_arts is not None:
-                    # If an archived loser's GGUF was moved away AND its eval is no longer
-                    # reusable (e.g. judge.version bumped after promote), rebuild it instead
-                    # of crashing llama-server on a missing file.
-                    needs_missing_file = any(
-                        not Path(m.path).exists()
-                        and _eval_is_reusable(
-                            state,
-                            m.artifact_id,
-                            m,
-                            spec,
-                            is_baseline=False,
-                            has_baseline_responses=bool(
-                                (baselines.get((m.quant or "").lower()) or {}).get("responses")
-                            ),
-                            baseline_hash=baseline_hashes.get((m.quant or "").lower()),
-                        )
-                        is None
-                        for m in reused_arts
-                    )
-                    if needs_missing_file:
-                        reused_arts = None
-                if reused_arts is not None:
-                    manifests = reused_arts
-                    state.clear_job("sweep", rkey)
-                    console.print(f"{rkey}: reusing pruned artifacts")
-                else:
-                    if not _guard_disk(spec, workspace, state, rkey):
-                        console.print(f"{rkey}: skipped — insufficient disk")
-                        continue
-                    # the prune component owns (and writes) ("prune", rkey) and
-                    # ("convert", <id>) — run_sweep must not clobber those rows
-                    if _accepts_kwarg(build_artifacts_fn, "resume"):
-                        manifests = build_artifacts_fn(
-                            spec, workspace, retention, cal_path, resume=resume
-                        )
-                    else:
-                        manifests = build_artifacts_fn(spec, workspace, retention, cal_path)
-                    state.clear_job("sweep", rkey)
-                    console.print(f"{rkey}: built {len(manifests)} artifact(s)")
             except manual_error as e:
                 # the prune component marked ("prune", rkey) as 'manual' before raising
                 manual_steps.append({"stage": "prune", "key": rkey, "instructions": str(e)})
@@ -813,62 +959,23 @@ def run_sweep(
                 state.mark_failed("sweep", rkey, f"{type(e).__name__}: {e}")
                 console.print(f"{rkey}: FAILED ({e}) — continuing with the rest of the grid")
                 continue
+            if manifests is None:
+                continue
 
             for manifest in manifests:
-                aid = manifest.artifact_id
-                manifests_by_id[aid] = manifest
-                qkey = (manifest.quant or "").lower()
-                base_summary = baselines.get(qkey)
-                base_responses = (base_summary or {}).get("responses")
-                base_hash = baseline_hashes.get(qkey)
-                reused_summary = (
-                    _eval_is_reusable(
-                        state,
-                        aid,
-                        manifest,
-                        spec,
-                        is_baseline=False,
-                        has_baseline_responses=bool(base_responses),
-                        baseline_hash=base_hash,
-                    )
-                    if resume
-                    else None
+                manifests_by_id[manifest.artifact_id] = manifest
+                summary = _evaluate_candidate(
+                    spec, workspace, state, manifest, eval_path, baselines,
+                    baseline_hashes, evaluate_fn, resume=resume, console=console,
                 )
-                if reused_summary is not None:
-                    candidates.append((manifest, reused_summary))
-                    console.print(f"eval: reusing results for {aid}")
-                    continue
-                state.mark_running("eval", aid)
-                try:
-                    summary = evaluate_fn(
-                        spec, workspace, manifest, eval_path,
-                        baseline_responses=base_responses,
-                        resume=resume,
-                    )
-                except Exception as e:
-                    state.mark_failed("eval", aid, f"{type(e).__name__}: {e}")
-                    console.print(f"eval failed for {aid}: {e} — continuing")
-                    continue
-                state.mark_done(
-                    "eval",
-                    aid,
-                    meta={
-                        "summary": summary,
-                        "artifact_hash": manifest.artifact_hash,
-                        "judge_version": spec.judge.version,
-                        "had_baseline": bool(base_responses),
-                        "baseline_hash": base_hash,
-                    },
-                )
-                candidates.append((manifest, summary))
-                console.print(f"eval: scored {aid}")
+                if summary is not None:
+                    candidates.append((manifest, summary))
 
-        # -- scoring + gates -------------------------------------------------------
+        # -- scoring + gates + report --------------------------------------------
         rows, winner_inputs = _score_rows(spec, pack, baselines, candidates)
         winner_id = select_winner(winner_inputs)
         _record_metrics(state, rows)
 
-        # -- report ------------------------------------------------------------------
         failed_jobs = [j for j in state.jobs() if j["status"] == "failed"]
         md = render_report(
             spec, config_hash, pack, rows, winner_id, failed_jobs, manual_steps,
@@ -881,7 +988,7 @@ def run_sweep(
         else:
             console.print("winner: none (no candidate passed all blocking gates)")
 
-        # -- manual steps -------------------------------------------------------------
+        # -- manual steps ---------------------------------------------------------
         if manual_steps and not candidates:
             # nothing was evaluated: the sweep genuinely cannot continue until the
             # user runs the prepared step(s). The CLI turns this into exit code 2.
@@ -892,40 +999,14 @@ def run_sweep(
                 f"in {report_path}"
             )
 
-        # -- optional promotion ---------------------------------------------------------
+        # -- optional promotion ---------------------------------------------------
         if promote:
-            if winner_id is None:
-                console.print("promotion skipped: no candidate passed all blocking gates")
-            else:
-                winner_row = next(r for r in rows if r.artifact_id == winner_id)
-                result = promote_winner(
-                    spec,
-                    manifests_by_id[winner_id],
-                    report_path,
-                    workspace,
-                    gates=winner_row.gates,
-                    rationale=(
-                        f"Highest weighted score ({winner_row.weighted:.4f}) among candidates "
-                        "passing all blocking gates."
-                    ),
-                    losers=[
-                        m
-                        for m, _ in candidates
-                        if m is not None and m.artifact_id != winner_id
-                    ],
-                )
-                console.print(result.message)
-                if not result.ok:
-                    state.mark_failed("sweep", "promote", result.message)
-                    raise RuntimeError(
-                        f"Promotion failed at the {result.stage} step: {result.message} "
-                        f"The sweep report is at {report_path}."
-                    )
-                state.clear_job("sweep", "promote")
+            _promote_sweep_winner(
+                spec, workspace, state, winner_id, rows, manifests_by_id,
+                candidates, report_path, console,
+            )
 
         return report_path
-    finally:
-        state.close()
 
 
 def _guard_disk(
@@ -970,14 +1051,15 @@ def _manual_summary(manual_steps: list[dict[str, Any]], report_path: Path) -> st
 def _record_metrics(state: StateDB, rows: list[ArtifactRow]) -> None:
     """Persist the scored rows for `reap-lab status` (report queries)."""
     for row in rows:
-        state.record_metric(row.artifact_id, "weighted_score", row.weighted)
+        metrics: dict[str, float | str] = {"weighted_score": row.weighted}
         if row.is_baseline:
-            state.record_metric(row.artifact_id, "gates", "baseline")
-            continue
-        if row.retention_vs_baseline is not None:
-            state.record_metric(row.artifact_id, "quality_retention", row.retention_vs_baseline)
-        if row.peak_vram_gb is not None:
-            state.record_metric(row.artifact_id, "peak_vram_gb", row.peak_vram_gb)
-        if row.decode_tps is not None:
-            state.record_metric(row.artifact_id, "decode_tps", row.decode_tps)
-        state.record_metric(row.artifact_id, "gates", "PASS" if row.gates_pass else "FAIL")
+            metrics["gates"] = "baseline"
+        else:
+            if row.retention_vs_baseline is not None:
+                metrics["quality_retention"] = row.retention_vs_baseline
+            if row.peak_vram_gb is not None:
+                metrics["peak_vram_gb"] = row.peak_vram_gb
+            if row.decode_tps is not None:
+                metrics["decode_tps"] = row.decode_tps
+            metrics["gates"] = "PASS" if row.gates_pass else "FAIL"
+        state.record_metrics(row.artifact_id, metrics)

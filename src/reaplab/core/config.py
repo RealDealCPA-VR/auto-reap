@@ -13,6 +13,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from reaplab.core.hashing import canonical_hash, file_hash
 from reaplab.core.records import TaskType
 
 
@@ -337,8 +338,6 @@ class SweepSpec(BaseModel):
           point of the knob; minting a new run (and regenerating every dataset)
           would make it unusable.
         """
-        from reaplab.core.hashing import canonical_hash
-
         payload = self.model_dump(
             mode="json",
             exclude={
@@ -368,8 +367,6 @@ class SweepSpec(BaseModel):
         and whitespace edits don't invalidate runs); other files hash raw bytes. A
         missing file falls back to its path string so synthetic specs (tests) still
         hash — real runs fail later with a clear file-not-found."""
-        from reaplab.core.hashing import canonical_hash, file_hash
-
         raw = getattr(self, attr)
         path = Path(raw)
         if not path.exists():

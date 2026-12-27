@@ -42,7 +42,7 @@ def _detect_vram_gb() -> float | None:
     try:
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, encoding="utf-8", timeout=5,
+            capture_output=True, text=True, encoding="utf-8", timeout=5, check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             vals: list[float] = []
@@ -136,9 +136,9 @@ def _draft_pack_via_provider(
                 cleaned_domains.append(dom)
             data["domains"] = cleaned_domains
             pack = DomainPack.model_validate(data)
-            from reaplab.datagen.planning import _validate_pack_for_generation  # noqa: PLC0415
+            from reaplab.datagen.planning import validate_pack_for_generation  # noqa: PLC0415
 
-            _validate_pack_for_generation(pack)
+            validate_pack_for_generation(pack)
             return pack
         except (ProviderError, ValueError, Exception) as e:  # noqa: BLE001 - fall back to template
             last_error = str(e)[:300]

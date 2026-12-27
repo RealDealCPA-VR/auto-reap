@@ -14,28 +14,18 @@ T = TypeVar("T", bound=BaseModel)
 
 def read_jsonl(path: str | Path, model: type[T]) -> list[T]:
     """Read and validate every line. Raises on the first invalid record with its line number."""
-    out: list[T] = []
-    with open(path, encoding="utf-8") as f:
-        for lineno, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                out.append(model.model_validate(json.loads(line)))
-            except Exception as e:  # noqa: BLE001 - re-raise with location
-                raise ValueError(f"{path}:{lineno}: invalid {model.__name__}: {e}") from e
-    return out
+    return list(iter_jsonl(path, model))
 
 
 def iter_jsonl(path: str | Path, model: type[T]) -> Iterator[T]:
     with open(path, encoding="utf-8") as f:
-        for lineno, line in enumerate(f, 1):
-            line = line.strip()
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
             if not line:
                 continue
             try:
                 yield model.model_validate(json.loads(line))
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - re-raise with location
                 raise ValueError(f"{path}:{lineno}: invalid {model.__name__}: {e}") from e
 
 
